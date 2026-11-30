@@ -42,6 +42,19 @@ searches per well plus a re-focus every 5 photos). v8 does that work once in
 the map, focuses once per well, and saves photos in the background while the
 stage is already moving to the next spot.
 
+2026-11-30 (focus fix, after BR/FR/ML came out soft):
+- Focus spots vote. No more "must be within 0.2 mm of the last well": that threw
+  away BR's and FR's real focus (the right-hand wells sit ~0.45 mm higher). The
+  plane most spots agree with (within 80 um) wins; spots off it are dropped.
+- Curved surface only with 7+ agreeing spots including 3 of the 4 rim spots;
+  otherwise a flat tilted plane (ML had 3 corners missing on one side).
+- Blur score = cell edges / coarse contrast (was / medium detail, which rated very
+  blurry photos about as sharp as good ones). Yardstick = the score of an in-focus
+  photo at the well's own focus spots, so a well that's soft all over is caught
+  (was: 70% of the well's own average).
+- Re-shoots: no 10% cap; each searches wider (+-0.5 mm, further if needed) when
+  focus isn't close by. Over 20% soft: the well's focus is measured again first.
+
 Version 9 (2026-11-23):
 - Z slack allowance raised from 0.05 to 0.25 mm. Every Z move now finishes by
   coming UP from 0.25 mm below, so the Z screw's slack can't leave photos a bit
@@ -208,7 +221,8 @@ BACKLASH = 0.50                        # mm: Z always finishes moving upwards fr
 TILT_R = 11.0                          # mm from the well centre for the 4 tilt-check points
 TILT_MAX = 0.02                        # mm per mm: ignore tilt fits steeper than this (20 um/mm)
 CHECK = ThreadPoolExecutor(max_workers=1)  # photo sharpness checks while the stage moves on
-ANCHOR_MM = 0.20                       # a later well's focus must be this close to the last one's
+SPOT_AGREE_MM = 0.08                   # focus spots further than this from the well's surface are dropped
+WIDE_HALF = 0.50                       # mm either side of the guess for a wide focus search
 MAX_RECOVER = 5                        # GRBL restarts/alarms a scan re-homes after before giving up
 OUTPUT_ROTATE = 180                    # degrees; camera was turned 180 on 2026-11-23
 MAP_SPOTS = [(0.0, 0.0)] + [                 # centre, inner ring (8 mm), outer ring (14 mm)
@@ -217,8 +231,10 @@ MAP_SPOTS = [(0.0, 0.0)] + [                 # centre, inner ring (8 mm), outer 
 DARK_LEVEL = 205                       # smoothed pixel darker than this = stained stuff
 CONTENT_MIN = 0.01                     # >1% such pixels: tile has something to judge focus on
 BLUR_RATIO = 0.70                      # sharpness below 70% of the well's typical = blurry
+SHARP_RATIO = 0.65                     # ... or below 65% of the well's in-focus spots = blurry
+REMEASURE_FRAC = 0.20                  # more than this share of a well soft: measure its focus again
 OUTLIER_UM = 0.025                     # check point this far off the others is thrown out
-RESHOOT_MAX = 0.10                     # re-shoot at most 10% of a well's photos
+RESHOOT_MAX = 1.0                      # share of a well's photos that may be re-shot (1.0 = all)
 OFFSETS_FILE = os.path.join(SCANS, "well_offsets.json")
 _FLAT = None
 
@@ -419,16 +435,19 @@ class Writer:
 
 def tile_quality(img):
     """(fraction of dark stained pixels, sharpness score) for one photo.
-    The score compares fine detail to coarse detail, so it doesn't depend much
-    on how many cells are in the picture, only on how sharp they are."""
+    The score is fine detail (cell edges) divided by coarse contrast (how much
+    stained stuff there is). Blur removes the first but keeps the second, so the
+    score falls the further out of focus a photo is, whatever the number of cells.
+    (Until 2026-11-30 it divided by medium detail, which blur also removes: very
+    blurry photos then scored about as high as sharp ones. On the 30 Nov scan
+    that version rated BR 0.8x as sharp as BL; this one 0.3x, matching the photos.)"""
     small = even_out(cv2.resize(img, (640, 480), interpolation=cv2.INTER_AREA))
     g = small[48:432, 64:576, 1].astype(np.float32)
     # judged on a smoothed copy, so a badly blurred photo still counts as "has cells"
     dark = float((cv2.GaussianBlur(g, (0, 0), 6) < DARK_LEVEL).mean())
-    g1 = cv2.GaussianBlur(g, (0, 0), 1.0)          # remove pixel noise first, or a very
-    hp = float(cv2.Laplacian(g1, cv2.CV_32F).var())   # blurry photo can score as "sharp"
-    bp = float((g1 - cv2.GaussianBlur(g, (0, 0), 6)).var())
-    return dark, hp / max(bp, 1e-3)
+    hp = float(cv2.Laplacian(cv2.GaussianBlur(g, (0, 0), 1.5), cv2.CV_32F).var())
+    coarse = float(cv2.GaussianBlur(g, (0, 0), 4).var())
+    return dark, hp / max(coarse, 1e-3)
 
 
 # ---------------------------------------------------------------- focus
@@ -483,11 +502,11 @@ def sweep(s, cam, centre, half, step, zmin, zmax, fine=False):
     return zs, np.array(vals)
 
 
-def autofocus(s, cam, z_start, zmin, zmax):
+def autofocus(s, cam, z_start, zmin, zmax, half=0.30):
     """Full search. Returns (best machine Z, contrast ratio) or (None, ratio)."""
     centre = z_start
     for _ in range(4):                             # coarse, moving the window if needed
-        zs, v = sweep(s, cam, centre, 0.30, 0.05, zmin, zmax)
+        zs, v = sweep(s, cam, centre, half, 0.05, zmin, zmax)
         if len(zs) < 3:
             return None, 0.0
         best, i = peak(zs, v)
@@ -502,8 +521,10 @@ def autofocus(s, cam, z_start, zmin, zmax):
     return float(best), ratio
 
 
-def fine_focus(s, cam, z_pred, zmin, zmax):
-    """Quick local focus around z_pred. Returns best Z or None (nothing to focus on)."""
+def fine_focus(s, cam, z_pred, zmin, zmax, strict=False):
+    """Quick local focus around z_pred. Returns best Z or None (nothing to focus on).
+    strict: also None when focus is further away than this small search reaches
+    (sharpest point still at the edge), so the caller can search wider."""
     centre = z_pred
     for _ in range(2):
         zs, v = sweep(s, cam, centre, 0.09, 0.015, zmin, zmax)
@@ -513,12 +534,25 @@ def fine_focus(s, cam, z_pred, zmin, zmax):
         if 0 < i < len(zs) - 1:
             break
         centre = zs[i]                             # sharpest at the edge: look further
+    else:
+        if strict:
+            return None
     if v.max() / max(np.median(v), 1e-6) < 1.08:
         return None
     zs, v = sweep(s, cam, best, 0.045, 0.015, zmin, zmax, fine=True)   # settle it on cell edges
     if len(zs) >= 3:
         best = peak(zs, v)[0]
     return float(best)
+
+
+def spot_focus(s, cam, z_pred, zmin, zmax):
+    """Focus here, starting near z_pred: a quick local search first; if focus is
+    further away than that reaches, a wide search (+-0.5 mm, moving on if the
+    sharpest point is at the edge, up to the Z limit). Best Z or None."""
+    z = fine_focus(s, cam, z_pred, zmin, zmax, strict=True)
+    if z is None:
+        z, _ = autofocus(s, cam, z_pred, zmin, zmax, half=WIDE_HALF)
+    return z
 
 
 class Surface:
@@ -1129,10 +1163,11 @@ def spiral_order(tiles, sx, sy):
     return sorted(tiles, key=key)
 
 
-def find_focus_spiral(s, cam, cx, cy, order, z_guess, a, zmin, zmax, hz, tries=8, anchored=False):
+def find_focus_spiral(s, cam, cx, cy, order, z_guess, a, zmin, zmax, hz, tries=8):
     """Walk the spiral from the middle without taking photos, looking for stained
     cells (blurred colonies still show as dark); autofocus at the first places
-    that have some. Returns (z, (dx, dy)) or (None, None)."""
+    that have some, starting near the last well's height but accepting focus
+    wherever it really is. Returns (z, (dx, dy)) or (None, None)."""
     attempts = 0
     for dx, dy in order:
         move(s, cx + dx, cy + dy, a.feed)
@@ -1142,23 +1177,8 @@ def find_focus_spiral(s, cam, cx, cy, order, z_guess, a, zmin, zmax, hz, tries=8
         attempts += 1
         print(f"  focus try {attempts} at ({dx:+.1f},{dy:+.1f}) mm, "
               f"{100 * dark:.0f}% stained", flush=True)
-        if anchored:                               # a well before this one focused: plates are
-            z = fine_focus(s, cam, z_guess, zmin, zmax)   # flat to ~0.2 mm, so look near it
-            if z is not None and abs(z - z_guess) > ANCHOR_MM:
-                print(f"  (found {z - hz:.3f} mm, too far from the last well; trying elsewhere)",
-                      flush=True)
-                z = None
-            if z is not None:
-                print(f"  focused at Z {z - hz:.3f} mm", flush=True)
-                return z, (dx, dy)
-            if attempts < tries // 2:
-                continue                           # try a few other places before a full search
-        z, _ = autofocus(s, cam, z_guess, zmin, zmax)
-        if anchored and z is not None and abs(z - z_guess) > ANCHOR_MM:
-            print(f"  (full search found {z - hz:.3f} mm, too far from the last well; ignored)",
-                  flush=True)
-            z = None
-        if z is None and not anchored:             # cells here but focus far off: look wider
+        z = spot_focus(s, cam, z_guess, zmin, zmax)
+        if z is None:                              # cells here but focus far off: look wider
             zs, v = sweep(s, cam, z_guess, 1.5, 0.1, zmin, zmax)
             if len(zs) >= 3 and v.max() / max(np.median(v), 1e-6) >= 1.15:
                 z, _ = autofocus(s, cam, float(peak(zs, v)[0]), zmin, zmax)
@@ -1177,29 +1197,22 @@ FOCUS_SPOTS_9 = [(0.0, 0.0)] + \
      for t in (45, 135, 225, 315)]
 
 
-def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, anchored=False, fcsv=None):
+def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, fcsv=None, refs=None):
     """Focus at 9 spots: centre, 4 at 7.5 mm, 4 near the rim at 14 mm (an empty spot
-    looks up to 3 mm around for cells). The first spot of a later well searches near
-    the last well's height and ignores results further than ANCHOR_MM. Returns
-    [(dx, dy, z)] for the spots that focused. (Chosen from the 2026-11-27 surveys.)"""
+    looks up to 3 mm around for cells). Each spot starts near the spots already
+    found (the first near the last well's height) and searches wider when focus
+    isn't close by, so a well sitting higher or lower than the last is still
+    found. Which spots to trust is decided afterwards by fit_surface (they vote).
+    refs: if given, the sharpness of an in-focus photo at each spot is added to it
+    (the blur check's yardstick). Returns [(dx, dy, z)] for the spots that focused."""
     hz = home[2]
     cx, cy = well_centre(w, home)
     pts = []
     for dx0, dy0 in FOCUS_SPOTS_9:
         dx, dy, dark = find_cells(s, cam, cx, cy, dx0, dy0, a)
         move(s, cx + dx, cy + dy, a.feed)
-        if pts:
-            z = fine_focus(s, cam, float(np.median([p[2] for p in pts])), zmin, zmax)
-        else:
-            z = fine_focus(s, cam, z_guess, zmin, zmax) if anchored else None
-            if z is not None and abs(z - z_guess) > ANCHOR_MM:
-                z = None
-            if z is None:
-                z, _ = autofocus(s, cam, z_guess, zmin, zmax)
-                if anchored and z is not None and abs(z - z_guess) > ANCHOR_MM:
-                    print(f"  (found {z - hz:.3f} mm, too far from the last well; ignored)",
-                          flush=True)
-                    z = None
+        start = float(np.median([p[2] for p in pts])) if pts else z_guess
+        z = spot_focus(s, cam, start, zmin, zmax)
         moved = "" if (dx, dy) == (dx0, dy0) else f"  (cells {dx - dx0:+.0f},{dy - dy0:+.0f} mm away)"
         where = f"({dx0:+5.1f},{dy0:+5.1f})"
         if z is None:
@@ -1209,6 +1222,12 @@ def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, anchored=False, fcsv=N
         print(f"  focus spot {where} Z {z - hz:6.3f} mm{moved}", flush=True)
         if fcsv:
             fcsv.write(f"{w},well-focus,{dx:.1f},{dy:.1f},{z - hz:.4f},stained {100 * dark:.1f}%\n")
+        if refs is not None:                       # what "sharp" looks like in this well
+            move_z(s, z)
+            time.sleep(a.settle)
+            d, q = tile_quality(grab(cam))
+            if d >= CONTENT_GOOD:
+                refs.append(q)
     if pts:
         zz = [p[2] for p in pts]
         print(f"  focused {len(pts)} of {len(FOCUS_SPOTS_9)} spots, "
@@ -1216,13 +1235,42 @@ def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, anchored=False, fcsv=N
     return pts
 
 
-def fit_surface(pts):
-    """Height z(dx, dy) through the focused spots: a gently curved surface (tilt plus
-    a bowl or dome, possibly lopsided) with 7+ spots, a flat tilted plane with fewer.
-    One spot that disagrees by > 30 um is dropped. Never predicts outside the
-    measured heights +-60 um, so it can't bend away past the outer spots."""
-    P = np.array(pts, float)
-    curved = len(P) >= 7
+def fit_surface(pts, prefer=None):
+    """Height z(dx, dy) through the focused spots. Returns (z_at, info).
+
+    1. The spots vote: every tilted plane through 3 of them is tried, and the one
+       that the most spots agree with (within SPOT_AGREE_MM) wins. Spots that
+       disagree (a dark colony, debris) are dropped. A tie between two different
+       heights goes to the one nearer `prefer` (the last well's height).
+    2. A gently curved surface (tilt plus bowl/dome) only when 7+ spots agree AND
+       at least 3 of the 4 rim spots are among them; otherwise a flat tilted
+       plane, which can't bend off where there were no spots (ML, 2026-11-30).
+    3. Never predicts outside the agreeing heights +-60 um."""
+    P = np.array(pts, float)[:, :3]
+    n = len(P)
+    best = None
+    for i in range(n):
+        for j in range(i + 1, n):
+            for k in range(j + 1, n):
+                T = P[[i, j, k]]
+                A = np.c_[np.ones(3), T[:, 0], T[:, 1]]
+                if abs(np.linalg.det(A)) < 1.0:      # three spots nearly in a line
+                    continue
+                c = np.linalg.solve(A, T[:, 2])
+                if abs(c[1]) > TILT_MAX or abs(c[2]) > TILT_MAX:
+                    continue
+                res = np.abs(np.c_[np.ones(n), P[:, 0], P[:, 1]] @ c - P[:, 2])
+                agree = res <= SPOT_AGREE_MM
+                key = (-int(agree.sum()),
+                       round(abs(c[0] - prefer) / SPOT_AGREE_MM) if prefer is not None else 0,
+                       float(res[agree].sum()))
+                if best is None or key < best[0]:
+                    best = (key, agree)
+    keep = best[1] if best is not None else np.ones(n, bool)
+    if keep.sum() < 3:
+        keep = np.ones(n, bool)
+    rim = int(sum(1 for p in P[keep] if math.hypot(p[0], p[1]) > 10))
+    curved = keep.sum() >= 7 and rim >= 3
 
     def design(x, y):
         cols = [np.ones_like(x), x, y]
@@ -1230,8 +1278,7 @@ def fit_surface(pts):
             cols += [x * x, y * y, x * y]
         return np.stack(cols, -1)
 
-    keep = np.ones(len(P), bool)
-    for _ in range(2):
+    for _ in range(2):                              # then drop one spot > 30 um off the curve
         coef = np.linalg.lstsq(design(P[keep, 0], P[keep, 1]), P[keep, 2], rcond=None)[0]
         res = np.abs(design(P[:, 0], P[:, 1]) @ coef - P[:, 2])
         worst = int(np.argmax(np.where(keep, res, -1)))
@@ -1244,7 +1291,16 @@ def fit_surface(pts):
     def z_at(dx, dy):
         z = float(design(np.array([float(dx)]), np.array([float(dy)]))[0] @ coef)
         return min(max(z, lo), hi)
-    return z_at
+    info = {"kind": "curved" if curved else "flat tilted", "used": int(keep.sum()),
+            "dropped": [tuple(p) for p in P[~keep]], "centre": float(np.median(P[keep, 2]))}
+    return z_at, info
+
+
+def report_fit(info, hz):
+    for p in info["dropped"]:
+        print(f"  (spot at ({p[0]:+.1f},{p[1]:+.1f}) Z {p[2] - hz:.3f} mm disagrees with the "
+              f"others; not used)", flush=True)
+    print(f"  surface: {info['kind']}, through {info['used']} spots", flush=True)
 
 
 def focus_well(s, cam, w, home, guess, a, zmin, zmax, fcsv=None):
@@ -1364,7 +1420,8 @@ def scan(a, wells, size):
         well_plane = (z_fixed, 0.0, 0.0)          # (older 7-spot mode, unused)
         z_track = [z_fixed]                        # --map-each-well: current focus, carried well to well
         recoveries = 0                             # GRBL restarts survived (MAX_RECOVER allowed)
-        well_ok = False                            # a well has focused: later wells search near it
+        well_ok = False                            # a well has focused: later wells start near it
+        plate_refs = []                            # in-focus sharpness from every well so far
 
         calib = calibrate(s, cam, size) if a.calibrate else load_calib()
         if calib and calib.get("slack_mm"):
@@ -1403,13 +1460,15 @@ def scan(a, wells, size):
                 if wi > 0:
                     print(f"\n{w}:")
                 order = tiles
+                refs = []                          # sharpness of in-focus photos at the focus spots
                 if a.map_each_well:                # 9 focus spots -> curved surface, then photos
                     tf = time.time()
                     pts = []
                     for attempt in range(2):
                         try:
+                            refs.clear()
                             pts = measure_well(s, cam, w, home, z_track[0], a, zmin, zmax,
-                                               anchored=well_ok, fcsv=fcsv)
+                                               fcsv=fcsv, refs=refs)
                             break
                         except GrblStopped as e:
                             recoveries += 1
@@ -1417,15 +1476,17 @@ def scan(a, wells, size):
                             if recoveries > MAX_RECOVER or attempt:
                                 raise
                             recover(s, home)
+                    plate_refs.extend(refs)
                     surf_w = None
                     if len(pts) >= 3:
-                        surf_w = fit_surface(pts)
-                        z_track[0] = float(np.median([p[2] for p in pts]))
+                        surf_w, finfo = fit_surface(pts, prefer=z_track[0] if well_ok else None)
+                        report_fit(finfo, hz)
+                        z_track[0] = finfo["centre"]
                         well_ok = True
                     else:                          # sparse well: find any cells, focus there
                         zfound, where = find_focus_spiral(s, cam, cx, cy,
                                                           spiral_order(tiles, sx, sy), z_track[0],
-                                                          a, zmin, zmax, hz, anchored=well_ok)
+                                                          a, zmin, zmax, hz)
                         if zfound is None:
                             print(f"  focused: WARNING nothing to focus on; using Z "
                                   f"{z_track[0] - hz:.3f} mm (last good height)", flush=True)
@@ -1522,28 +1583,74 @@ def scan(a, wells, size):
                         and inside_fraction(d[1], d[2], fx, fy) >= 0.4]   # mostly in the well
                 checked = surf or a.map_each_well
                 if checked and not a.no_recheck and len(cont) >= 4:
+                    # Yardstick: how sharp this well's photos are when truly in focus (taken
+                    # at the focus spots), not the well's average, which is itself blurry
+                    # when the whole well is off (BR, 2026-11-30). Falls back to the other
+                    # wells' spots, then to the old "70% of the well's average".
                     med = float(np.median([d[8] for d in cont]))
-                    soft = sorted([d for d in cont if d[8] < BLUR_RATIO * med], key=lambda d: d[8])
+                    spot_ref = (float(np.median(refs)) if len(refs) >= 3 else
+                                float(np.median(plate_refs)) if len(plate_refs) >= 3 else None)
+                    if spot_ref:
+                        ref = max(med, spot_ref)
+                        thr = SHARP_RATIO * ref
+                    else:
+                        ref, thr = med, BLUR_RATIO * med
+                    soft = sorted([d for d in cont if d[8] < thr], key=lambda d: d[8])
                     cap = max(3, int(a.reshoot_max * len(tiles)))
-                    fixed = 0
+                    fixed, still = 0, 0
                     if soft:
-                        print(f"  {len(soft)} photo(s) look soft, re-shooting "
-                              f"{min(len(soft), cap)}...")
+                        print(f"  {len(soft)} of {len(cont)} photos with cells look soft, "
+                              f"re-shooting {min(len(soft), cap)}...", flush=True)
                     try:
+                        if (a.map_each_well and soft and len(soft) > REMEASURE_FRAC * len(cont)
+                                and len(cont) >= 10):
+                            # many soft: the surface itself is probably off; measure again
+                            print("  that's a lot: measuring this well's focus again first",
+                                  flush=True)
+                            pts2 = measure_well(s, cam, w, home, z_track[0], a, zmin, zmax,
+                                                fcsv=fcsv)
+                            if len(pts2) >= 3:
+                                surf_w2, finfo2 = fit_surface(pts2, prefer=z_track[0])
+                                report_fit(finfo2, hz)
+                                soft = [d[:5] + (surf_w2(d[1], d[2]),) + d[6:] for d in soft]
+                        z_taken = {d[0]: d[5] for d in done}
                         for i, dx, dy, x, y, z, name, dark, q in soft[:cap]:
                             move(s, x, y, a.feed)
-                            zl = fine_focus(s, cam, z, zmin, zmax)
-                            if zl is None or abs(zl - z) < 0.02:
-                                continue                   # it was in focus; just faint cells
-                            move_z(s, zl)
-                            time.sleep(a.settle)
-                            img = grab(cam)
+                            z0 = z_taken[i]                # height it was first taken at
+                            img = None
+                            if abs(z - z0) >= 0.02:        # re-measured surface: try its height first
+                                move_z(s, z)
+                                time.sleep(a.settle)
+                                img = grab(cam)
+                                _, q2 = tile_quality(img)
+                                zl = z
+                                if q2 < thr:
+                                    img = None
+                            if img is None:
+                                zl = spot_focus(s, cam, z, zmin, zmax)
+                                if zl is None or abs(zl - z0) < 0.02:
+                                    continue               # it was in focus; just faint cells
+                                move_z(s, zl)
+                                time.sleep(a.settle)
+                                img = grab(cam)
+                                _, q2 = tile_quality(img)
+                            if q2 < thr:                   # still soft: one wide search from here
+                                zw, _ = autofocus(s, cam, zl, zmin, zmax, half=WIDE_HALF)
+                                if zw is not None and abs(zw - zl) >= 0.02:
+                                    move_z(s, zw)
+                                    time.sleep(a.settle)
+                                    img2 = grab(cam)
+                                    _, q3 = tile_quality(img2)
+                                    if q3 > q2:
+                                        img, q2, zl = img2, q3, zw
+                            if q2 <= q:
+                                continue                   # no better than the first photo: keep it
                             writer.put(os.path.join(folder, name), img)
-                            _, q2 = tile_quality(img)
                             fixed += 1
+                            still += q2 < thr
                             fcsv.write(f"{w},reshoot,{dx:.2f},{dy:.2f},{zl - hz:.4f},"
-                                       f"{name} was {1000 * (z - zl):+.0f} um off, sharpness "
-                                       f"{q / med:.2f}->{q2 / med:.2f}\n")
+                                       f"{name} was {1000 * (z0 - zl):+.0f} um off, sharpness "
+                                       f"{q / ref:.2f}->{q2 / ref:.2f}\n")
                     except GrblStopped as e:          # skip the rest of the re-shoots
                         recoveries += 1
                         print(f"  GRBL stopped during re-shoots ({e}); re-homing", flush=True)
@@ -1551,7 +1658,8 @@ def scan(a, wells, size):
                             raise
                         recover(s, home)
                     if soft:
-                        print(f"  re-shot {fixed} (the rest were already as sharp as they get)")
+                        print(f"  re-shot {fixed}" + (f" ({still} still a bit soft)" if still else "")
+                              + " (the rest were already as sharp as they get)", flush=True)
                 elif checked and not a.no_recheck:
                     print("  blur check skipped (too few photos with cells in them)")
                 fcsv.flush()
@@ -1656,7 +1764,7 @@ def main():
     p.add_argument("--check-points", type=int, default=5, choices=(5, 7),
                    help="focus check points per well (default 5)")
     p.add_argument("--reshoot-max", type=float, default=RESHOOT_MAX,
-                   help="largest fraction of a well that may be re-shot (default 0.10)")
+                   help="largest fraction of a well that may be re-shot (default 1.0 = all)")
     p.add_argument("--z", type=float, default=None,
                    help="rough focus height, mm up from home (default: from the focus map)")
     p.add_argument("--rotate", type=int, default=OUTPUT_ROTATE, choices=(0, 90, 180, 270),

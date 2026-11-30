@@ -648,6 +648,8 @@ class App:
             p["step"], p["focus_done"] = "focus", p.get("focus_done", 0) + 1
         elif line.strip().startswith("focused ") or line.strip().startswith("WARNING: nothing sharp"):
             p["step"] = "photos"
+        elif "measuring this well's focus again" in line:  # many soft photos: re-measure
+            p["step"], p["focus_done"] = "focus", 0
         if m:
             p["taken"], p["total"] = int(m[1]), int(m[2])
             p["left_min"] = float(m[4])
