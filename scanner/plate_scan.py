@@ -55,6 +55,17 @@ stage is already moving to the next spot.
 - Re-shoots: no 10% cap; each searches wider (+-0.5 mm, further if needed) when
   focus isn't close by. Over 20% soft: the well's focus is measured again first.
 
+2026-12-02 (speed fix: the 30 Nov evening scan took 124 min instead of 47):
+- Re-shoots stop when they aren't helping: checked every 8 tries; if fewer than
+  2 of the last 8 came out clearly sharper (+20%), the rest are kept as they are.
+- Re-measure only when re-shoots find focus consistently off the map (>25 um),
+  and if the new map comes out the same as the old one it isn't used.
+- Wide focus search only when the small one shows focus is further away (not on
+  empty spots), one +-0.6 mm window (first well of a plate: up to 3).
+- GRBL silent with no ok: ask its state; paused -> resume; alive -> soft reset
+  (keeps position) and send the line again, no re-homing. Waits 8 s, not 90.
+- Log prints the sharpness yardstick for each well.
+
 Version 9 (2026-11-23):
 - Z slack allowance raised from 0.05 to 0.25 mm. Every Z move now finishes by
   coming UP from 0.25 mm below, so the Z screw's slack can't leave photos a bit
@@ -222,7 +233,7 @@ TILT_R = 11.0                          # mm from the well centre for the 4 tilt-
 TILT_MAX = 0.02                        # mm per mm: ignore tilt fits steeper than this (20 um/mm)
 CHECK = ThreadPoolExecutor(max_workers=1)  # photo sharpness checks while the stage moves on
 SPOT_AGREE_MM = 0.08                   # focus spots further than this from the well's surface are dropped
-WIDE_HALF = 0.50                       # mm either side of the guess for a wide focus search
+WIDE_HALF = 0.60                       # mm either side of the guess for a wide focus search
 MAX_RECOVER = 5                        # GRBL restarts/alarms a scan re-homes after before giving up
 OUTPUT_ROTATE = 180                    # degrees; camera was turned 180 on 2026-11-23
 MAP_SPOTS = [(0.0, 0.0)] + [                 # centre, inner ring (8 mm), outer ring (14 mm)
@@ -235,6 +246,7 @@ SHARP_RATIO = 0.65                     # ... or below 65% of the well's in-focus
 REMEASURE_FRAC = 0.20                  # more than this share of a well soft: measure its focus again
 OUTLIER_UM = 0.025                     # check point this far off the others is thrown out
 RESHOOT_MAX = 1.0                      # share of a well's photos that may be re-shot (1.0 = all)
+RESHOOT_SAMPLE = 8                     # re-shoots tried before deciding whether to go on
 OFFSETS_FILE = os.path.join(SCANS, "well_offsets.json")
 _FLAT = None
 
@@ -292,21 +304,64 @@ class GrblStopped(RuntimeError):
     """GRBL restarted or went into alarm mid-run: the scan re-homes and carries on."""
 
 
-def send(s, line, timeout=None):
-    timeout = timeout or (240 if line.startswith("$H") else 90)
+def grbl_status(s, wait=1.0):
+    """GRBL's one-word state ('Idle', 'Run', 'Hold:0', 'Alarm'...) or None if silent.
+    '?' is answered straight away even when GRBL is stuck on a half-received line."""
+    s.write(b"?")
+    buf, t = "", time.time()
+    while time.time() - t < wait:
+        buf += s.read(s.in_waiting or 1).decode(errors="ignore")
+        m = re.search(r"<([\w:]+)[|,]", buf)
+        if m:
+            return m.group(1)
+    return None
+
+
+def send(s, line, timeout=None, retry=True):
+    """Send one line and wait for GRBL's ok.
+
+    If no ok comes (it happened mid-scan, 2026-11-30, about once an hour: GRBL alive
+    but silent, most likely a command garbled by electrical noise), ask GRBL what
+    state it is in. Paused ('Hold') -> resume. Otherwise alive -> a soft reset clears
+    the half-received line (GRBL keeps its position when reset while standing
+    still, so no re-homing) and the line is sent again. Only if that fails, or GRBL
+    is in ALARM or says nothing, is GrblStopped raised (-> re-home and carry on)."""
+    homing = line.startswith("$H")
+    timeout = timeout or (240 if homing else 8)
     s.write((line + "\n").encode())
     buf, t = "", time.time()
-    while time.time() - t < timeout:
-        buf += s.read(s.in_waiting or 1).decode(errors="ignore")
-        if "Grbl " in buf:                         # its start-up message: it has just reset
-            raise GrblStopped(f"{line} -> GRBL restarted")
-        if "ok" in buf:
-            return
-        if "ALARM" in buf:
-            raise GrblStopped(f"{line} -> {buf.strip()}")
-        if "error" in buf:
-            raise RuntimeError(f"{line} -> {buf.strip()}")
-    raise GrblStopped(f"{line} -> no reply (GRBL probably restarted)")
+    while True:
+        while time.time() - t < timeout:
+            buf += s.read(s.in_waiting or 1).decode(errors="ignore")
+            if "Grbl " in buf:                     # its start-up message: it has just reset
+                raise GrblStopped(f"{line} -> GRBL restarted (said: {' '.join(buf.split())[-80:]})")
+            if "ok" in buf:
+                return
+            if "ALARM" in buf:
+                raise GrblStopped(f"{line} -> {buf.strip()}")
+            if "error" in buf:
+                raise RuntimeError(f"{line} -> {buf.strip()}")
+        st = None if homing else grbl_status(s)
+        if st and st.startswith("Hold"):           # paused itself (Hold pin noise?): go on
+            print(f"  (GRBL paused itself during '{line}'; resumed)", flush=True)
+            s.write(b"~")
+            t = time.time()
+            continue
+        break
+    said = " ".join(buf.split())[-80:] or "nothing"
+    if st and not st.startswith("Alarm") and retry:
+        s.write(b"\x18")                           # clear the half-received line
+        time.sleep(2.0)
+        s.reset_input_buffer()
+        st2 = grbl_status(s)
+        if st2 and st2.startswith("Idle"):
+            print(f"  (GRBL missed '{line}' [state {st}, said {said}]; cleared and resent it, "
+                  f"no re-homing needed)", flush=True)
+            _zpos[0] = None                        # make the next Z move a full one
+            return send(s, line, retry=False)
+        st = f"{st}, then {st2 or 'silent'} after a reset"
+    raise GrblStopped(f"{line} -> no reply in {timeout:.0f} s (GRBL state: {st or 'no answer'}; "
+                      f"it said: {said})")
 
 
 def recover(s, home):
@@ -502,10 +557,12 @@ def sweep(s, cam, centre, half, step, zmin, zmax, fine=False):
     return zs, np.array(vals)
 
 
-def autofocus(s, cam, z_start, zmin, zmax, half=0.30):
-    """Full search. Returns (best machine Z, contrast ratio) or (None, ratio)."""
+def autofocus(s, cam, z_start, zmin, zmax, half=0.30, moves=4):
+    """Full search. Returns (best machine Z, contrast ratio) or (None, ratio).
+    moves: how many windows it may try, moving towards the sharper side. With
+    moves=1 a sharpest point at the window's edge counts as "not found"."""
     centre = z_start
-    for _ in range(4):                             # coarse, moving the window if needed
+    for _ in range(moves):                         # coarse, moving the window if needed
         zs, v = sweep(s, cam, centre, half, 0.05, zmin, zmax)
         if len(zs) < 3:
             return None, 0.0
@@ -513,6 +570,9 @@ def autofocus(s, cam, z_start, zmin, zmax, half=0.30):
         if 0 < i < len(zs) - 1:
             break
         centre = zs[i]                             # peak at the edge: look further
+    else:
+        if moves == 1:
+            return None, 0.0
     ratio = float(v.max() / max(np.median(v), 1e-6))
     if ratio < 1.15:
         return None, ratio
@@ -521,10 +581,11 @@ def autofocus(s, cam, z_start, zmin, zmax, half=0.30):
     return float(best), ratio
 
 
-def fine_focus(s, cam, z_pred, zmin, zmax, strict=False):
+def fine_focus(s, cam, z_pred, zmin, zmax, strict=False, why=None):
     """Quick local focus around z_pred. Returns best Z or None (nothing to focus on).
     strict: also None when focus is further away than this small search reaches
-    (sharpest point still at the edge), so the caller can search wider."""
+    (sharpest point still at the edge), so the caller can search wider; then
+    why["far"] is set (if a dict is given)."""
     centre = z_pred
     for _ in range(2):
         zs, v = sweep(s, cam, centre, 0.09, 0.015, zmin, zmax)
@@ -536,6 +597,8 @@ def fine_focus(s, cam, z_pred, zmin, zmax, strict=False):
         centre = zs[i]                             # sharpest at the edge: look further
     else:
         if strict:
+            if why is not None:
+                why["far"] = True
             return None
     if v.max() / max(np.median(v), 1e-6) < 1.08:
         return None
@@ -545,13 +608,17 @@ def fine_focus(s, cam, z_pred, zmin, zmax, strict=False):
     return float(best)
 
 
-def spot_focus(s, cam, z_pred, zmin, zmax):
-    """Focus here, starting near z_pred: a quick local search first; if focus is
-    further away than that reaches, a wide search (+-0.5 mm, moving on if the
-    sharpest point is at the edge, up to the Z limit). Best Z or None."""
-    z = fine_focus(s, cam, z_pred, zmin, zmax, strict=True)
-    if z is None:
-        z, _ = autofocus(s, cam, z_pred, zmin, zmax, half=WIDE_HALF)
+def spot_focus(s, cam, z_pred, zmin, zmax, moves=1):
+    """Focus here, starting near z_pred: a quick local search first. Only if that
+    shows focus is further away (sharpest at its edge, not just "nothing here") a
+    wide search, +-WIDE_HALF in one window: enough for a well 0.45 mm higher than
+    the last, not far enough to lock onto dust on the plate's underside ~0.8 mm
+    away (FR, 2026-11-30). moves>1 lets it walk further (first well of a plate).
+    Best Z or None."""
+    why = {}
+    z = fine_focus(s, cam, z_pred, zmin, zmax, strict=True, why=why)
+    if z is None and why.get("far"):
+        z, _ = autofocus(s, cam, z_pred, zmin, zmax, half=WIDE_HALF, moves=moves)
     return z
 
 
@@ -1197,7 +1264,7 @@ FOCUS_SPOTS_9 = [(0.0, 0.0)] + \
      for t in (45, 135, 225, 315)]
 
 
-def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, fcsv=None, refs=None):
+def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, fcsv=None, refs=None, first_moves=1):
     """Focus at 9 spots: centre, 4 at 7.5 mm, 4 near the rim at 14 mm (an empty spot
     looks up to 3 mm around for cells). Each spot starts near the spots already
     found (the first near the last well's height) and searches wider when focus
@@ -1212,7 +1279,7 @@ def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, fcsv=None, refs=None):
         dx, dy, dark = find_cells(s, cam, cx, cy, dx0, dy0, a)
         move(s, cx + dx, cy + dy, a.feed)
         start = float(np.median([p[2] for p in pts])) if pts else z_guess
-        z = spot_focus(s, cam, start, zmin, zmax)
+        z = spot_focus(s, cam, start, zmin, zmax, moves=1 if pts else first_moves)
         moved = "" if (dx, dy) == (dx0, dy0) else f"  (cells {dx - dx0:+.0f},{dy - dy0:+.0f} mm away)"
         where = f"({dx0:+5.1f},{dy0:+5.1f})"
         if z is None:
@@ -1468,7 +1535,8 @@ def scan(a, wells, size):
                         try:
                             refs.clear()
                             pts = measure_well(s, cam, w, home, z_track[0], a, zmin, zmax,
-                                               fcsv=fcsv, refs=refs)
+                                               fcsv=fcsv, refs=refs,
+                                               first_moves=1 if well_ok else 3)
                             break
                         except GrblStopped as e:
                             recoveries += 1
@@ -1597,25 +1665,51 @@ def scan(a, wells, size):
                         ref, thr = med, BLUR_RATIO * med
                     soft = sorted([d for d in cont if d[8] < thr], key=lambda d: d[8])
                     cap = max(3, int(a.reshoot_max * len(tiles)))
-                    fixed, still = 0, 0
+                    if spot_ref:
+                        print(f"  sharpness: in-focus spots {spot_ref:.4f}, typical photo here "
+                              f"{med:.4f}, 'soft' below {thr:.4f}", flush=True)
                     if soft:
                         print(f"  {len(soft)} of {len(cont)} photos with cells look soft, "
-                              f"re-shooting {min(len(soft), cap)}...", flush=True)
+                              f"re-shooting up to {min(len(soft), cap)}...", flush=True)
+                    # Re-shoot worst first. After SAMPLE tries, look at what happened:
+                    # hardly any got clearly sharper -> they were as sharp as they get (on
+                    # 2026-11-30 most "soft" photos were; re-shooting them all doubled the
+                    # scan time) -> stop. Sharper, and focus consistently off the map ->
+                    # the map is off: measure the well again, retake the rest at its height.
+                    fixed = still = tried = 0
+                    offs, gains = [], []             # focus offsets found; 1 = came out sharper
+                    surf_w2 = None
+                    z_taken = {d[0]: d[5] for d in done}
                     try:
-                        if (a.map_each_well and soft and len(soft) > REMEASURE_FRAC * len(cont)
-                                and len(cont) >= 10):
-                            # many soft: the surface itself is probably off; measure again
-                            print("  that's a lot: measuring this well's focus again first",
-                                  flush=True)
-                            pts2 = measure_well(s, cam, w, home, z_track[0], a, zmin, zmax,
-                                                fcsv=fcsv)
-                            if len(pts2) >= 3:
-                                surf_w2, finfo2 = fit_surface(pts2, prefer=z_track[0])
-                                report_fit(finfo2, hz)
-                                soft = [d[:5] + (surf_w2(d[1], d[2]),) + d[6:] for d in soft]
-                        z_taken = {d[0]: d[5] for d in done}
                         for i, dx, dy, x, y, z, name, dark, q in soft[:cap]:
+                            if tried and tried % RESHOOT_SAMPLE == 0:
+                                recent = sum(gains[-RESHOOT_SAMPLE:])
+                                if recent < 0.25 * RESHOOT_SAMPLE:
+                                    print(f"  re-shooting isn't helping ({recent} of the last "
+                                          f"{RESHOOT_SAMPLE} came out clearly sharper); keeping "
+                                          f"the rest", flush=True)
+                                    break
+                                off = float(np.median(offs)) if offs else 0.0
+                                if (tried == RESHOOT_SAMPLE and a.map_each_well and len(cont) >= 10
+                                        and abs(off) >= 0.025
+                                        and len(soft) > REMEASURE_FRAC * len(cont)):
+                                    print(f"  focus is {1000 * off:+.0f} um off the map here: "
+                                          f"measuring this well's focus again", flush=True)
+                                    pts2 = measure_well(s, cam, w, home, z_track[0] + off, a,
+                                                        zmin, zmax, fcsv=fcsv)
+                                    if len(pts2) >= 3:
+                                        surf_w2, finfo2 = fit_surface(pts2, prefer=z_track[0] + off)
+                                        report_fit(finfo2, hz)
+                                        moved = np.median([abs(surf_w2(d[1], d[2]) - z_taken[d[0]])
+                                                           for d in soft])
+                                        if moved < 0.02:   # same map as before: it wasn't the map
+                                            print("  (the map came out the same; carrying on "
+                                                  "photo by photo)", flush=True)
+                                            surf_w2 = None
+                            if surf_w2 is not None:
+                                z = surf_w2(dx, dy)
                             move(s, x, y, a.feed)
+                            tried += 1
                             z0 = z_taken[i]                # height it was first taken at
                             img = None
                             if abs(z - z0) >= 0.02:        # re-measured surface: try its height first
@@ -1629,13 +1723,15 @@ def scan(a, wells, size):
                             if img is None:
                                 zl = spot_focus(s, cam, z, zmin, zmax)
                                 if zl is None or abs(zl - z0) < 0.02:
+                                    gains.append(0)
                                     continue               # it was in focus; just faint cells
+                                offs.append(zl - z0)
                                 move_z(s, zl)
                                 time.sleep(a.settle)
                                 img = grab(cam)
                                 _, q2 = tile_quality(img)
                             if q2 < thr:                   # still soft: one wide search from here
-                                zw, _ = autofocus(s, cam, zl, zmin, zmax, half=WIDE_HALF)
+                                zw, _ = autofocus(s, cam, zl, zmin, zmax, half=WIDE_HALF, moves=1)
                                 if zw is not None and abs(zw - zl) >= 0.02:
                                     move_z(s, zw)
                                     time.sleep(a.settle)
@@ -1643,6 +1739,7 @@ def scan(a, wells, size):
                                     _, q3 = tile_quality(img2)
                                     if q3 > q2:
                                         img, q2, zl = img2, q3, zw
+                            gains.append(int(q2 >= 1.2 * q))
                             if q2 <= q:
                                 continue                   # no better than the first photo: keep it
                             writer.put(os.path.join(folder, name), img)
@@ -1658,8 +1755,8 @@ def scan(a, wells, size):
                             raise
                         recover(s, home)
                     if soft:
-                        print(f"  re-shot {fixed}" + (f" ({still} still a bit soft)" if still else "")
-                              + " (the rest were already as sharp as they get)", flush=True)
+                        print(f"  re-shot {fixed} of {tried} tried"
+                              + (f" ({still} still a bit soft)" if still else ""), flush=True)
                 elif checked and not a.no_recheck:
                     print("  blur check skipped (too few photos with cells in them)")
                 fcsv.flush()
