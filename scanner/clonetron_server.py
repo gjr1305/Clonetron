@@ -304,7 +304,7 @@ class App:
     def _button_scan(self):
         mode = "map" if os.path.exists(MAP_FILE) else "focus-once"
         err = self.start_job("scan", {"wells": list(self.cfg["scan_order"]), "mode": mode,
-                                      "reshoot": True, "name": "plate"})
+                                      "reshoot": False, "name": "plate"})
         if err:
             self._show(["Can't scan:"] + textwrap.wrap(err, 20)[:3], 8)
 

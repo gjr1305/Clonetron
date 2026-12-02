@@ -55,6 +55,15 @@ stage is already moving to the next spot.
 - Re-shoots: no 10% cap; each searches wider (+-0.5 mm, further if needed) when
   focus isn't close by. Over 20% soft: the well's focus is measured again first.
 
+2026-12-02 afternoon (FR focused on dust under the plate; scan took 96 min):
+- First spot of each well: one +-0.8 mm sweep; if a clear peak sits a layer
+  (>0.4 mm) above the strongest, that one is taken (cells sit above the plate's
+  underside, dust/scratches ~0.7 mm below).
+- Each well starts from the last well in the same column (L/R): the right-hand
+  wells sit ~0.6 mm higher.
+- Focus spots that split into two layers >0.4 mm apart: the lower layer is dropped.
+- Re-shoots off by default in the app (tick "Re-shoot blurry photos" to use them).
+
 2026-12-02 (speed fix: the 30 Nov evening scan took 124 min instead of 47):
 - Re-shoots stop when they aren't helping: checked every 8 tries; if fewer than
   2 of the last 8 came out clearly sharper (+20%), the rest are kept as they are.
@@ -232,6 +241,7 @@ BACKLASH = 0.50                        # mm: Z always finishes moving upwards fr
 TILT_R = 11.0                          # mm from the well centre for the 4 tilt-check points
 TILT_MAX = 0.02                        # mm per mm: ignore tilt fits steeper than this (20 um/mm)
 CHECK = ThreadPoolExecutor(max_workers=1)  # photo sharpness checks while the stage moves on
+LAYER_GAP_MM = 0.40                    # focus spots this far apart in height: two layers
 SPOT_AGREE_MM = 0.08                   # focus spots further than this from the well's surface are dropped
 WIDE_HALF = 0.60                       # mm either side of the guess for a wide focus search
 MAX_RECOVER = 5                        # GRBL restarts/alarms a scan re-homes after before giving up
@@ -606,6 +616,30 @@ def fine_focus(s, cam, z_pred, zmin, zmax, strict=False, why=None):
     if len(zs) >= 3:
         best = peak(zs, v)[0]
     return float(best)
+
+
+def first_spot_focus(s, cam, z_start, zmin, zmax, half=0.80):
+    """Focus for the first spot of a well, when the height may be well off (the
+    right-hand wells sit ~0.6 mm higher than the left) and there may be a second,
+    wrong layer ~0.7 mm lower: dust/scratches under the plate (FR, 2026-12-02).
+    One sweep of +-0.8 mm in 50 um steps finds every peak; if a clear one sits a
+    layer (> LAYER_GAP_MM) above the strongest, that one is taken, because the
+    cells always sit above the plate's underside.
+    Then the usual fine search there. Best Z or None."""
+    zs, v = sweep(s, cam, z_start, half, 0.05, zmin, zmax)
+    if len(zs) < 5:
+        return None
+    base = float(np.median(v))
+    if v.max() / max(base, 1e-6) < 1.15:
+        return None                                # nothing here to focus on
+    i = int(np.argmax(v))                          # the strongest peak...
+    above = [k for k in range(len(v))              # ...unless a clear one sits a layer higher
+             if zs[k] > zs[i] + LAYER_GAP_MM and v[k] - base >= 0.4 * (v[i] - base)
+             and (k == 0 or v[k] >= v[k - 1]) and (k == len(v) - 1 or v[k] >= v[k + 1])]
+    if above:
+        i = max(above, key=lambda k: v[k])
+    z, _ = autofocus(s, cam, float(zs[i]), zmin, zmax, half=0.10, moves=2)
+    return z if z is not None else float(zs[i])
 
 
 def spot_focus(s, cam, z_pred, zmin, zmax, moves=1):
@@ -1279,7 +1313,8 @@ def measure_well(s, cam, w, home, z_guess, a, zmin, zmax, fcsv=None, refs=None, 
         dx, dy, dark = find_cells(s, cam, cx, cy, dx0, dy0, a)
         move(s, cx + dx, cy + dy, a.feed)
         start = float(np.median([p[2] for p in pts])) if pts else z_guess
-        z = spot_focus(s, cam, start, zmin, zmax, moves=1 if pts else first_moves)
+        z = (spot_focus(s, cam, start, zmin, zmax) if pts
+             else first_spot_focus(s, cam, start, zmin, zmax))
         moved = "" if (dx, dy) == (dx0, dy0) else f"  (cells {dx - dx0:+.0f},{dy - dy0:+.0f} mm away)"
         where = f"({dx0:+5.1f},{dy0:+5.1f})"
         if z is None:
@@ -1314,6 +1349,20 @@ def fit_surface(pts, prefer=None):
        plane, which can't bend off where there were no spots (ML, 2026-11-30).
     3. Never predicts outside the agreeing heights +-60 um."""
     P = np.array(pts, float)[:, :3]
+    # Two layers? Spots more than LAYER_GAP_MM apart in height mean some focused on
+    # dust or scratches under the plate (~0.7 mm below the cells, FR 2026-12-02).
+    # Cells always sit above the plate's underside: keep the upper layer.
+    under = np.empty((0, 3))
+    zs = np.sort(P[:, 2])
+    if len(zs) >= 3 and np.diff(zs).max() > LAYER_GAP_MM:
+        cut = zs[int(np.argmax(np.diff(zs)))]
+        upper = P[:, 2] > cut
+        if upper.sum() >= 2:
+            under, P = P[~upper], P[upper]
+    if len(P) < 3:                                 # too few left for a tilt: one height
+        zc = float(np.median(P[:, 2]))
+        return (lambda dx, dy: zc), {"kind": "flat", "used": len(P), "dropped": [],
+                                     "underside": [tuple(p) for p in under], "centre": zc}
     n = len(P)
     best = None
     for i in range(n):
@@ -1359,11 +1408,15 @@ def fit_surface(pts, prefer=None):
         z = float(design(np.array([float(dx)]), np.array([float(dy)]))[0] @ coef)
         return min(max(z, lo), hi)
     info = {"kind": "curved" if curved else "flat tilted", "used": int(keep.sum()),
-            "dropped": [tuple(p) for p in P[~keep]], "centre": float(np.median(P[keep, 2]))}
+            "dropped": [tuple(p) for p in P[~keep]], "centre": float(np.median(P[keep, 2])),
+            "underside": [tuple(p) for p in under]}
     return z_at, info
 
 
 def report_fit(info, hz):
+    for p in info.get("underside", []):
+        print(f"  (spot at ({p[0]:+.1f},{p[1]:+.1f}) Z {p[2] - hz:.3f} mm is a lower layer: dust "
+              f"or scratches under the plate; not used)", flush=True)
     for p in info["dropped"]:
         print(f"  (spot at ({p[0]:+.1f},{p[1]:+.1f}) Z {p[2] - hz:.3f} mm disagrees with the "
               f"others; not used)", flush=True)
@@ -1489,6 +1542,7 @@ def scan(a, wells, size):
         recoveries = 0                             # GRBL restarts survived (MAX_RECOVER allowed)
         well_ok = False                            # a well has focused: later wells start near it
         plate_refs = []                            # in-focus sharpness from every well so far
+        col_z = {}                                 # last good height per column ("L", "R")
 
         calib = calibrate(s, cam, size) if a.calibrate else load_calib()
         if calib and calib.get("slack_mm"):
@@ -1527,16 +1581,22 @@ def scan(a, wells, size):
                 if wi > 0:
                     print(f"\n{w}:")
                 order = tiles
-                refs = []                          # sharpness of in-focus photos at the focus spots
+                refs = None if a.no_recheck else []   # in-focus sharpness at the focus spots
                 if a.map_each_well:                # 9 focus spots -> curved surface, then photos
                     tf = time.time()
                     pts = []
+                    # Start from the last well in the same column (L or R): the right-hand
+                    # wells sit ~0.6 mm higher than the left (2026-11-30/12-02), and
+                    # starting FR from FL's height let it lock onto dust under the plate.
+                    if w[1:] in col_z:
+                        z_track[0] = col_z[w[1:]]
                     for attempt in range(2):
                         try:
-                            refs.clear()
+                            if refs:
+                                refs.clear()
                             pts = measure_well(s, cam, w, home, z_track[0], a, zmin, zmax,
                                                fcsv=fcsv, refs=refs,
-                                               first_moves=1 if well_ok else 3)
+                                               first_moves=3)
                             break
                         except GrblStopped as e:
                             recoveries += 1
@@ -1544,12 +1604,13 @@ def scan(a, wells, size):
                             if recoveries > MAX_RECOVER or attempt:
                                 raise
                             recover(s, home)
-                    plate_refs.extend(refs)
+                    plate_refs.extend(refs or [])
                     surf_w = None
                     if len(pts) >= 3:
                         surf_w, finfo = fit_surface(pts, prefer=z_track[0] if well_ok else None)
                         report_fit(finfo, hz)
                         z_track[0] = finfo["centre"]
+                        col_z[w[1:]] = finfo["centre"]
                         well_ok = True
                     else:                          # sparse well: find any cells, focus there
                         zfound, where = find_focus_spiral(s, cam, cx, cy,
