@@ -136,11 +136,9 @@ class Scan:
         return b[:-len(EXT)] if b.endswith(EXT) else b
 
     def results_folder(self):
-        """Where stitched pictures and results go: the folder itself, or
-        '<name> results' next to a .clonescan file (the scan file is never changed)."""
-        if self.zip is None:
-            return self.folder
-        d = os.path.join(os.path.dirname(self.path), self.name + " results")
+        """Where stitched pictures and results go: '<name> results' next to the
+        .clonescan file or scan folder. The scan itself is never changed."""
+        d = os.path.join(os.path.dirname(os.path.normpath(self.path)), self.name + " results")
         os.makedirs(d, exist_ok=True)
         return d
 

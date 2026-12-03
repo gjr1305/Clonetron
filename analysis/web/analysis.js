@@ -22,14 +22,21 @@ async function showLibrary(path) {
   ['viewer', 'plateDock', 'wellDock', 'hud'].forEach(id => $(id).hidden = true);
   $('emptybg').hidden = false;
   $('navScans').classList.add('on'); $('navScan').classList.remove('on');
-  const places = await api('/api/places');
-  const chips = [];
-  places.drives.forEach(d => chips.push(`<button class="usb" data-p="${esc(d)}">USB: ${esc(d)}</button>`));
-  places.recent.forEach(d => chips.push(`<button data-p="${esc(d)}">${esc(shortPath(d))}</button>`));
-  chips.push(`<button data-p="${esc(places.home)}">Home folder</button>`);
-  $('places').innerHTML = chips.join('');
-  $('places').querySelectorAll('button').forEach(b => b.onclick = () => listFolder(b.dataset.p));
-  listFolder(path || curPath || places.drives[0] || places.recent[0] || places.home);
+  let places = {recent: [], known: [], home: ''};
+  try { places = await api('/api/places'); } catch (e) { /* still show a folder below */ }
+  const start = path || curPath || places.last || places.recent[0] ||
+                (places.known.find(k => k[0] === 'Documents') || [])[1] || places.home;
+  listFolder(start);
+  const chips = (drives) => {
+    const c = [];
+    drives.forEach(d => c.push(`<button class="usb" data-p="${esc(d)}">USB: ${esc(d)}</button>`));
+    places.recent.forEach(d => c.push(`<button data-p="${esc(d)}">${esc(shortPath(d))}</button>`));
+    places.known.forEach(([n, d]) => c.push(`<button data-p="${esc(d)}">${esc(n)}</button>`));
+    $('places').innerHTML = c.join('');
+    $('places').querySelectorAll('button').forEach(b => b.onclick = () => listFolder(b.dataset.p));
+  };
+  chips([]);
+  api('/api/drives').then(d => { if (d.drives.length) chips(d.drives); }).catch(() => {});
 }
 function shortPath(p) { const parts = p.split(/[\\/]/).filter(Boolean); return parts.slice(-2).join(' / '); }
 
@@ -92,6 +99,7 @@ async function openScan(path, keepWell) {
     `<span>Colonies</span><span>${scan.wells.some(w => w.counted) ? total : '–'}</span>` +
     `<span>Checked</span><span>${scan.wells.filter(w => w.reviewed).length} / ${scan.wells.length}</span>` +
     (scan.has_flat ? '' : `<span>Flat-field</span><span style="color:var(--warn)">missing</span>`);
+  $('resNote').textContent = `The scan itself is never changed. Results are saved in "${shortPath(scan.results).split(' / ').pop()}" next to it.`;
   drawWellGrid();
   const target = (keepWell && scan.wells.find(w => w.name === keepWell && w.stitched)) || scan.wells.find(w => w.stitched);
   if (target) selectWell(target.name);

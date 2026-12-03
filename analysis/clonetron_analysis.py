@@ -17,6 +17,7 @@ The .clonescan file itself is never changed.
 """
 import argparse
 import csv
+import shutil
 import io
 import json
 import os
@@ -72,14 +73,39 @@ def remember_folder(path):
 
 
 # ---------------------------------------------------------------- finding scans
+def _win_drives():
+    """Local drive letters other than C:. Network drives are left out: asking a
+    disconnected one can take half a minute."""
+    import ctypes
+    k = ctypes.windll.kernel32
+    mask, out = k.GetLogicalDrives(), []
+    for i, L in enumerate(string.ascii_uppercase):
+        if L in "ABC" or not mask >> i & 1:
+            continue
+        kind = k.GetDriveTypeW(f"{L}:\\")
+        if kind in (2, 3):                               # removable (USB stick) or fixed
+            out.append((f"{L}:\\", kind == 2))
+    return out
+
+
 def drives():
-    """Folders worth offering: USB sticks / drives that have a Clonetron folder, home."""
+    """USB sticks and other local drives: their Clonetron folder if they have one,
+    else (USB sticks only) the drive itself."""
     out = []
     if os.name == "nt":
-        for L in string.ascii_uppercase[2:]:
-            root = f"{L}:\\"
-            if os.path.exists(os.path.join(root, "Clonetron")):
-                out.append(os.path.join(root, "Clonetron"))
+        try:
+            found = _win_drives()
+        except Exception:
+            found = []
+        for root, usb in found:
+            try:
+                c = os.path.join(root, "Clonetron")
+                if os.path.isdir(c):
+                    out.append(c)
+                elif usb and os.path.isdir(root):
+                    out.append(root)
+            except OSError:
+                pass
     else:
         for base in ("/media", "/mnt", "/Volumes", "/tmp/clonetron-sim-usb"):
             if not os.path.isdir(base):
@@ -90,6 +116,25 @@ def drives():
                 if dirpath.count(os.sep) - base.count(os.sep) >= 2:
                     dirs[:] = []
     return out
+
+
+def known_folders():
+    """Documents, Desktop and Downloads as Windows has them (Documents can be moved,
+    e.g. to C:\\My Documents), falling back to the usual places in the home folder."""
+    home = os.path.expanduser("~")
+    found = {}
+    if os.name == "nt":
+        try:
+            import ctypes
+            for name, csidl in (("Documents", 5), ("Desktop", 0x10)):
+                buf = ctypes.create_unicode_buffer(260)
+                if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+                    found[name] = buf.value
+        except Exception:
+            pass
+    for name in ("Documents", "Desktop", "Downloads"):
+        found.setdefault(name, os.path.join(home, name))
+    return [[n, p] for n, p in found.items() if os.path.isdir(p)]
 
 
 def describe(path):
@@ -114,18 +159,47 @@ def describe(path):
     except Exception:
         item["bad"] = True
     res = results_dir(path, create=False)
-    item["stitched"] = bool(res and any(f.endswith("_stitched.jpg") for f in os.listdir(res)))
+    try:
+        item["stitched"] = bool(res and any(f.endswith("_stitched.jpg") for f in os.listdir(res)))
+    except OSError:
+        item["stitched"] = False
     item["counted"] = bool(res and os.path.exists(os.path.join(res, "colonies.json")))
     return item
 
 
+RESULT_FILES = ("_stitched.jpg", "_stitched.json", "_stitched_original.jpg",
+                "colonies.json", "counts.csv", "colonies.csv", "well_offsets_suggested.json")
+
+
+def old_results(folder):
+    """Result files an older version of the app wrote into a scan folder itself."""
+    try:
+        return [n for n in os.listdir(folder) if n.endswith(RESULT_FILES)]
+    except OSError:
+        return []
+
+
 def results_dir(path, create=True):
-    if os.path.isdir(path):
-        return path
-    d = os.path.join(os.path.dirname(path), os.path.basename(path)[:-len(clonescan.EXT)] + " results")
+    """Where a scan's results live: '<scan name> results' next to the scan, for both
+    .clonescan files and scan folders. The scan itself is never written to.
+    Results an older version left inside a scan folder are copied out (not moved)
+    the first time they're needed; until then they're read where they are."""
+    path = os.path.normpath(path)
+    name = os.path.basename(path)
+    if name.endswith(clonescan.EXT):
+        name = name[:-len(clonescan.EXT)]
+    d = os.path.join(os.path.dirname(path), name + " results")
+    if os.path.isdir(d):
+        return d
+    old = old_results(path) if os.path.isdir(path) else []
     if create:
         os.makedirs(d, exist_ok=True)
-    return d if os.path.isdir(d) else None
+        for n in old:
+            shutil.copy2(os.path.join(path, n), os.path.join(d, n))
+        if old:
+            print(f" copied {len(old)} earlier result files out of the scan folder into {d}")
+        return d
+    return path if old else None
 
 
 def _hidden(entry):
@@ -147,6 +221,9 @@ def browse(path):
     except PermissionError:
         raise ValueError("Windows doesn't allow opening this folder. Pick another one, "
                          "e.g. Documents or the USB stick.")
+    s = load_settings()
+    s["last"] = path
+    save_settings(s)
     dirs, scans = [], []
     for e in entries:
         n, p = e.name, e.path
@@ -420,9 +497,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(os.path.join(WEB, name))
             if u.path == "/api/places":
                 s = load_settings()
-                return self._send(200, {"drives": drives(), "recent": [p for p in s.get("recent", [])
-                                                                        if os.path.isdir(p)],
+                last = s.get("last")
+                return self._send(200, {"recent": [p for p in s.get("recent", []) if os.path.isdir(p)],
+                                        "last": last if last and os.path.isdir(last) else None,
+                                        "known": known_folders(),
                                         "home": os.path.expanduser("~"), "version": VERSION})
+            if u.path == "/api/drives":
+                return self._send(200, {"drives": drives()})
             if u.path == "/api/browse":
                 return self._send(200, browse(q.get("path")))
             if u.path == "/api/scan":

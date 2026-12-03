@@ -336,8 +336,7 @@ def stitch_folder(path, a):
     print(f"\n{scan.name}: {len(rows)} photos, wells {', '.join(wells)}"
           + ("" if scan.manifest.get("complete", True) else "  (scan was stopped early)")
           + ("" if flat.flat is not None else "  (no flat.npy: no white-background correction)"))
-    if scan.zip is not None:
-        print(f" results go in: {folder}")
+    print(f" results go in: {folder}")
     t0 = time.time()
     first = read(rows[0]["file"])
     h, w = first.shape[:2]
