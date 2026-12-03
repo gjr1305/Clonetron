@@ -21,6 +21,11 @@ positions.csv, the photos, calibration.json, flat.npy and scan_info.json).
 The .clonescan file itself is never changed: stitched pictures go into a
 "<scan name> results" folder next to it.
 
+After stitching, each well is cleaned (white background, dark colonies) and cropped
+to a circle just outside the well rim, so the plastic and neighbouring wells are
+gone but colonies on the wall are kept. The untouched picture, same crop, is saved
+as <well>_stitched_original.jpg.
+
 It also measures where each well's rim really is and writes
 well_offsets_suggested.json next to the stitched pictures. Copy that to the Pi as
 ~/scans/well_offsets.json and the next scans are centred on the wells and take
@@ -48,6 +53,10 @@ PLATE_MAX = 8000
 REG_SCALE = 0.5
 REG_MIN_RESPONSE = 0.12
 REG_MAX_SHIFT = 80
+CROP_MARGIN_MM = 0.6     # keep this much outside the rim so colonies on the wall stay in
+CLEAN_BG_MM = 2.5        # background estimate ignores dark things smaller than this
+CLEAN_FLOOR = 0.05       # anything this dark (fraction of white) or darker becomes black
+CLEAN_GAMMA = 1.6        # >1 darkens the stain, keeps the background white
 
 
 # ---------------------------------------------------------------- flat-field
@@ -199,17 +208,84 @@ def rotate_point(x, y, W, H, deg):
     return x, y
 
 
-def write_well_info(out, canvas, sc, M, rot):
-    """<well>_stitched.json next to the picture: its scale and where the well is in it,
+def well_info(canvas, sc, M, rot):
+    """Scale of the stitched well and where the well is in it (after rotation),
     so colony sizes come out in mm and the rim can be left out of the count."""
     ppm = math.sqrt(abs(np.linalg.det(M))) * sc
     H, W = canvas.shape[:2]
     found = find_rim(canvas, WELL_RADIUS * ppm)
     cx, cy = (found[0] if found is not None else (W / 2, H / 2))
     cx, cy = rotate_point(float(cx), float(cy), W, H, rot)
-    with open(out[:-4] + ".json", "w") as f:
-        json.dump({"px_per_mm": round(ppm, 4), "centre_px": [round(cx, 1), round(cy, 1)],
-                   "rim_found": found is not None, "well_radius_mm": WELL_RADIUS}, f, indent=1)
+    return {"px_per_mm": round(ppm, 4), "centre_px": [round(cx, 1), round(cy, 1)],
+            "rim_found": found is not None, "well_radius_mm": WELL_RADIUS}
+
+
+# ---------------------------------------------------------------- clean-up after stitching
+def unscanned(img):
+    """Pixels no photo covered (the black canvas), slightly grown."""
+    m = (img.max(axis=2) < 15).astype(np.uint8)
+    return cv2.dilate(m, np.ones((9, 9), np.uint8)) > 0
+
+
+def clean_background(img, ppm):
+    """White background, dark colonies: divide out the uneven light (tile grid,
+    vignetting, plastic tint), then darken the stain a little. img is BGR uint8."""
+    img = img.copy()
+    empty = unscanned(img)
+    img[empty] = 255
+    k = min(1.0, 15.0 / ppm)                            # work on ~15 px/mm copy
+    small = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    r = max(3, int(round(CLEAN_BG_MM * ppm * k / 2)))
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, ker)  # local white level, stain removed
+    bg = cv2.GaussianBlur(bg, (0, 0), 0.8 * ppm * k)
+    bg = cv2.resize(bg, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
+    flat = cv2.divide(img, np.maximum(bg, 1), scale=255)
+    x = np.arange(256) / 255.0
+    lut = (np.clip((x - CLEAN_FLOOR) / (1 - CLEAN_FLOOR), 0, 1) ** CLEAN_GAMMA * 255).astype(np.uint8)
+    out = cv2.LUT(flat, lut)
+    out[empty] = 255
+    return out
+
+
+def crop_square(img, cx, cy, half):
+    """Square of side 2*half around (cx, cy); parts off the picture come out white.
+    Returns (crop, (x0, y0)) with x0, y0 the crop's top-left in the old picture."""
+    x0, y0 = int(round(cx - half)), int(round(cy - half))
+    s = int(round(2 * half))
+    out = np.full((s, s, 3), 255, np.uint8)
+    H, W = img.shape[:2]
+    ax, ay, bx, by = max(x0, 0), max(y0, 0), min(x0 + s, W), min(y0 + s, H)
+    if bx > ax and by > ay:
+        out[ay - y0:by - y0, ax - x0:bx - x0] = img[ay:by, ax:bx]
+    return out, (x0, y0)
+
+
+def finish_well(img, info):
+    """The stitched well (rotated) -> (cleaned picture, original picture, info).
+    If the rim was found both are cropped to a square around the well, and in the
+    cleaned one everything further than the rim + CROP_MARGIN_MM is made white."""
+    ppm = info["px_per_mm"]
+    info = dict(info, cleaned=True, crop_origin_px=[0, 0])
+    if info["rim_found"]:
+        cx, cy = info["centre_px"]
+        R = (WELL_RADIUS + CROP_MARGIN_MM) * ppm
+        img, (x0, y0) = crop_square(img, cx, cy, R + 0.3 * ppm)
+        info.update(centre_px=[round(cx - x0, 1), round(cy - y0, 1)], crop_origin_px=[x0, y0],
+                    crop_radius_mm=WELL_RADIUS + CROP_MARGIN_MM)
+    clean = clean_background(img, ppm)
+    if info["rim_found"]:
+        m = np.zeros(img.shape[:2], np.uint8)
+        c = (int(round(info["centre_px"][0])), int(round(info["centre_px"][1])))
+        cv2.circle(m, c, int(R), 255, -1, cv2.LINE_AA)
+        m = cv2.GaussianBlur(m, (0, 0), 2)[..., None].astype(np.float32) / 255
+        clean = (clean * m + 255 * (1 - m)).astype(np.uint8)
+    return clean, img, info
+
+
+def original_path(out):
+    """BL_stitched.jpg -> BL_stitched_original.jpg (same crop, colours untouched)."""
+    return out[:-4] + "_original.jpg"
 
 
 def well_offset(canvas, sc, mn, tiles, Q, M, w, h, centre):
@@ -281,9 +357,15 @@ def stitch_folder(path, a):
             Q = refine_offsets(tiles, P, w, h, flat, read) if not a.no_align else P
             if a.redo or not os.path.exists(out):
                 canvas, sc, mn = render(tiles, Q, w, h, WELL_MAX, flat, read)
-                cv2.imwrite(out, rotate(canvas, rot), [cv2.IMWRITE_JPEG_QUALITY, 92])
-                write_well_info(out, canvas, sc, M, rot)
-                print(f"   saved {os.path.basename(out)}")
+                info_w = well_info(canvas, sc, M, rot)
+                clean, orig, info_w = finish_well(rotate(canvas, rot), info_w)
+                cv2.imwrite(out, clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                cv2.imwrite(original_path(out), orig, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                with open(out[:-4] + ".json", "w") as f:
+                    json.dump(info_w, f, indent=1)
+                print(f"   saved {os.path.basename(out)} (cleaned"
+                      + (", cropped to the well)" if info_w["rim_found"] else "; rim not found, not cropped)"))
+                del clean, orig
                 centre = centres.get(wl)
                 if centre is None:                       # older scans: middle of the photo grid
                     xs, ys = [t[1] for t in tiles], [t[2] for t in tiles]
@@ -316,8 +398,11 @@ def stitch_folder(path, a):
         out = os.path.join(folder, "plate_stitched.jpg")
         if a.redo or not os.path.exists(out):
             try:
-                canvas, _, _ = render(all_tiles, np.vstack(all_offs), w, h, PLATE_MAX, flat, read)
-                cv2.imwrite(out, rotate(canvas, rot), [cv2.IMWRITE_JPEG_QUALITY, 92])
+                canvas, psc, _ = render(all_tiles, np.vstack(all_offs), w, h, PLATE_MAX, flat, read)
+                canvas = rotate(canvas, rot)
+                cv2.imwrite(original_path(out), canvas, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                ppm = math.sqrt(abs(np.linalg.det(M))) * psc
+                cv2.imwrite(out, clean_background(canvas, ppm), [cv2.IMWRITE_JPEG_QUALITY, 92])
                 print(" saved plate_stitched.jpg")
             except Exception as e:
                 print(f" couldn't make the whole-plate picture ({type(e).__name__}: {e})")

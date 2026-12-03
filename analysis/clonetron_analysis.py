@@ -8,7 +8,8 @@ Runs a small web server on this computer only (http://127.0.0.1:8770) and opens 
 in the browser. Nothing is sent anywhere. Needs numpy and opencv-python.
 
 What it keeps, next to each scan file, in "<scan name> results":
-  BL_stitched.jpg / .json   stitched well and its scale (from the stitcher)
+  BL_stitched.jpg / .json   stitched well (cleaned, cropped to the well) and its scale
+  BL_stitched_original.jpg  the same crop with the colours untouched
   colonies.json             colonies found per well, with your edits
   counts.csv                one row per well (written on Export)
   colonies.csv              one row per colony (written on Export)
@@ -243,7 +244,8 @@ def count_well(path, w, params, fresh=False):
         nid += 1
     data["wells"][w] = {"colonies": found + manual, "params": stats["params"],
                         "noise": stats["noise"], "threshold": stats["threshold"],
-                        "px_per_mm": ppm, "counted": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "px_per_mm": ppm, "origin_px": wi.get("crop_origin_px", [0, 0]),
+                        "counted": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "reviewed": False}
     write_colonies(res, data)
     return len(found)
@@ -319,9 +321,41 @@ def start_job(title, path, fn):
     threading.Thread(target=run, daemon=True).start()
 
 
-def stitch_job(path, redo=False):
+def stitch_job(path, redo=False, fresh=False):
+    """fresh: also delete all counts and hand edits."""
+    res = results_dir(path)
+    if fresh:
+        data = read_colonies(res)
+        if data["wells"]:
+            data["wells"] = {}
+            write_colonies(res, data)
+    before = {w: (well_info(res, w) or {}).get("crop_origin_px", [0, 0])
+              for w in read_colonies(res)["wells"]}
     a = types.SimpleNamespace(rotate=None, no_align=False, no_plate=False, redo=redo)
     stitch_scan.stitch_folder(path, a)
+    move_colonies(res, before)
+
+
+def move_colonies(res, before):
+    """A re-stitch can crop the well picture differently (older scans weren't cropped
+    at all), so shift saved colonies and hand edits to the new picture."""
+    data = read_colonies(res)
+    changed = False
+    for w, d in data["wells"].items():
+        old = d.get("origin_px", before.get(w, [0, 0]))
+        new = (well_info(res, w) or {}).get("crop_origin_px", [0, 0])
+        dx, dy = old[0] - new[0], old[1] - new[1]
+        if dx or dy:
+            for c in d.get("colonies", []):
+                c["x"] = round(c["x"] + dx, 1)
+                c["y"] = round(c["y"] + dy, 1)
+                if c.get("poly"):
+                    c["poly"] = [[p[0] + dx, p[1] + dy] for p in c["poly"]]
+            changed = True
+        d["origin_px"] = new
+    if changed:
+        write_colonies(res, data)
+        print(" colonies moved to match the new crop")
 
 
 def count_job(path, wells, params, fresh=False):
@@ -396,6 +430,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/image":
                 res = results_dir(q["path"], create=False) or ""
                 name = "plate_stitched.jpg" if q.get("well") == "plate" else f"{q['well']}_stitched.jpg"
+                if q.get("view") == "original":
+                    o = os.path.join(res, name[:-4] + "_original.jpg")
+                    if os.path.exists(o):
+                        name = os.path.basename(o)
                 return self._file(os.path.join(res, name), "image/jpeg")
             if u.path == "/api/colonies":
                 res = results_dir(q["path"], create=False)
@@ -418,8 +456,9 @@ class Handler(BaseHTTPRequestHandler):
                 remember_folder(b["path"])
                 return self._send(200, {"ok": True})
             if u.path == "/api/stitch":
-                start_job("Stitching " + os.path.basename(b["path"]), b["path"],
-                          lambda: stitch_job(b["path"], b.get("redo", False)))
+                start_job("Starting over: stitching" if b.get("fresh") else
+                          "Stitching " + os.path.basename(b["path"]), b["path"],
+                          lambda: stitch_job(b["path"], b.get("redo", False), b.get("fresh", False)))
                 return self._send(200, {"ok": True})
             if u.path == "/api/analyse":
                 fresh = bool(b.get("fresh"))

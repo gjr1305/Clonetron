@@ -45,7 +45,7 @@
   <div class="dockhead"><h2 id="scanTitle">Scan</h2><span class="sub" id="scanSub"></span></div>
   <div class="wellgrid" id="wellgrid"></div>
   <div class="kv" id="plateKv"></div>
-  <button class="primary wide" id="analyseBtn">Stitch and count</button>
+  <button class="primary wide" id="analyseBtn">Stitch</button>
   <details class="logdrawer" id="settingsBox"><summary>Counting settings</summary>
     <div class="settings">
       <div class="field"><label for="sens">Sensitivity <b id="sensV"></b></label>
@@ -66,6 +66,9 @@
   <div class="dockhead"><h2 id="wellTitle">Well</h2><span class="sub" id="wellSub"></span></div>
   <div class="bigpct" id="wellCount">–</div>
   <div class="kv" id="wellKv"></div>
+  <div class="field"><span class="lbl">Picture</span>
+    <div class="seg two" id="viewSeg"><button data-v="clean" class="on">Cleaned</button><button data-v="original">Original</button></div>
+  </div>
   <div class="field"><span class="lbl">Edit</span>
     <div class="seg two" id="toolSeg"><button data-t="select" class="on">Select</button><button data-t="add">Add colony</button></div>
   </div>

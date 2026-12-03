@@ -83,8 +83,8 @@ async function openScan(path, keepWell) {
   $('scanSub').textContent = (scan.made || '') + (scan.manifest && scan.manifest.complete === false ? ' · stopped early' : '');
   const withPhotos = scan.wells.filter(w => w.photos);
   const anyStitched = !withPhotos.some(w => !w.stitched), allCounted = withPhotos.every(w => w.counted);
-  $('analyseBtn').textContent = !anyStitched ? 'Stitch and count' : allCounted ? 'Re-stitch' : 'Count colonies';
-  $('analyseBtn').onclick = () => !anyStitched ? runJob('/api/analyse', {path, params})
+  $('analyseBtn').textContent = !anyStitched ? 'Stitch' : allCounted ? 'Re-stitch' : 'Count colonies';
+  $('analyseBtn').onclick = () => !anyStitched ? runJob('/api/stitch', {path})
     : allCounted ? (confirm('Stitch the photos again? Counts and your edits are kept.') && runJob('/api/stitch', {path, redo: true}))
     : runJob('/api/count', {path, params});
   const total = scan.wells.reduce((s, w) => s + (w.count || 0), 0);
@@ -128,14 +128,25 @@ async function selectWell(name) {
   img.onload = () => {
     $('overlay').setAttribute('width', img.naturalWidth); $('overlay').setAttribute('height', img.naturalHeight);
     $('overlay').setAttribute('viewBox', `0 0 ${img.naturalWidth} ${img.naturalHeight}`);
-    fit(); drawCols();
+    if (!keepZoom) fit();
+    keepZoom = false; drawCols();
   };
-  img.src = `/api/image?path=${q(scan.path)}&well=${name}&t=${Date.now()}`;
+  img.src = `/api/image?path=${q(scan.path)}&well=${name}&view=${picView}&t=${Date.now()}`;
   $('reviewed').checked = !!wellData.reviewed;
   ppm = (w.info && w.info.px_per_mm) || wellData.px_per_mm || 1;
   wellPanel();
 }
 let ppm = 1;
+let keepZoom = false;
+let picView = localStorage.getItem('ct-view') || 'clean';
+function showView() {
+  document.querySelectorAll('#viewSeg button').forEach(x => x.classList.toggle('on', x.dataset.v === picView));
+}
+document.querySelectorAll('#viewSeg button').forEach(b => b.onclick = () => {
+  picView = b.dataset.v; localStorage.setItem('ct-view', picView); showView();
+  if (scan && well) keepZoom = true, $('wellimg').src = `/api/image?path=${q(scan.path)}&well=${well}&view=${picView}&t=${Date.now()}`;
+});
+showView();
 
 function wellPanel() {
   const live = cols.filter(c => !c.removed);
@@ -299,8 +310,8 @@ showParams();
 const confirmRecount = () => confirm('Count again with these settings? Colonies you removed come back; colonies you added are kept.');
 $('recountBtn').onclick = () => confirmRecount() && runJob('/api/count', {path: scan.path, params});
 $('recountWellBtn').onclick = () => confirmRecount() && runJob('/api/count', {path: scan.path, params, wells: [well]});
-$('freshBtn').onclick = () => confirm('Start over? Every well is stitched again and counted from scratch with the current settings. All your edits (added and removed colonies, "checked by eye") are lost.')
-  && runJob('/api/analyse', {path: scan.path, params, fresh: true});
+$('freshBtn').onclick = () => confirm('Start over? Every well is stitched again and all counts and edits (added and removed colonies, "checked by eye") are deleted. Press Count colonies afterwards.')
+  && runJob('/api/stitch', {path: scan.path, redo: true, fresh: true});
 $('exportBtn').onclick = async () => {
   try {
     const d = await api('/api/export', {path: scan.path});
