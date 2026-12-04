@@ -55,6 +55,12 @@ stage is already moving to the next spot.
 - Re-shoots: no 10% cap; each searches wider (+-0.5 mm, further if needed) when
   focus isn't close by. Over 20% soft: the well's focus is measured again first.
 
+2026-12-04 (camera stopped mid-scan: "Camera frontend has timed out"):
+- Every photo is taken with a time limit. If the camera sends nothing for 8 s it is
+  restarted (stop/start, then fully reopened if that doesn't help) with the same
+  locked exposure and colour, and the photo is taken again. After 3 failed
+  restarts in a row the scan stops with a message to check the ribbon cable.
+
 2026-12-02 afternoon (FR focused on dust under the plate; scan took 96 min):
 - First spot of each well: one +-0.8 mm sweep; if a clear peak sits a layer
   (>0.4 mm) above the strongest, that one is taken (cells sit above the plate's
@@ -444,7 +450,30 @@ HAS_LORES = [False]
 
 
 def grab(cam, stream="main"):
-    """A frame that started after this call (so never one taken while moving)."""
+    """A frame that started after this call (so never one taken while moving).
+    If the camera stops sending pictures it is restarted and the photo taken again."""
+    if not isinstance(cam, Camera):
+        return _grab(cam, stream)
+    fails = 0
+    while True:
+        try:
+            return _timed(lambda: _grab(cam.real, stream), GRAB_TIMEOUT, raise_on_timeout=True)
+        except CameraStuck:
+            pass
+        except Exception as e:                     # e.g. the pipeline reports an error
+            print(f"  !! camera error: {e}", flush=True)
+        fails += 1
+        if fails > CAM_RESTARTS:
+            raise RuntimeError("the camera stopped sending pictures and restarting it didn't "
+                               "help. Turn the Pi off, reseat the camera ribbon cable at both "
+                               "ends, and start the scan again.")
+        try:
+            cam.restart()
+        except Exception as e:
+            print(f"  !! {e}", flush=True)
+
+
+def _grab(cam, stream="main"):
     try:
         req = cam.capture_request(flush=True)
     except TypeError:                              # older picamera2: drop one frame instead
@@ -739,7 +768,95 @@ def tiles_for_well(step_x, step_y, r=WELL_RADIUS):
 
 
 # ---------------------------------------------------------------- camera
+class Camera:
+    """The Picamera2 camera plus what's needed to bring it back if it stops sending
+    pictures (loose ribbon cable, 'Camera frontend has timed out')."""
+
+    def __init__(self, size):
+        self.size = size
+        self.controls = {}
+        self.restarts = 0
+        self.real = _start_picamera(size)
+
+    def __getattr__(self, name):                   # anything else goes to Picamera2
+        return getattr(self.real, name)
+
+    def set_controls(self, ctl):
+        self.controls.update(ctl)                  # remembered for a restart
+        self.real.set_controls(ctl)
+
+    def stop(self):                                # never hang at the end of a scan
+        _timed(lambda: self.real.stop(), 5)
+
+    def close(self):
+        _timed(lambda: self.real.close(), 5)
+
+    def restart(self):
+        self.restarts += 1
+        old = self.real
+        print(f"  !! camera stopped sending pictures; restarting it (restart {self.restarts})",
+              flush=True)
+        if _timed(lambda: (old.stop(), old.start()), 8) is not _TIMEOUT:
+            try:
+                if self.controls:
+                    old.set_controls(self.controls)
+                time.sleep(1)
+                _timed(lambda: _grab(old), GRAB_TIMEOUT, raise_on_timeout=True)
+                return                             # a stop/start was enough
+            except Exception:
+                pass
+        _timed(lambda: old.stop(), 5)              # fully close and open again
+        _timed(lambda: old.close(), 5)
+        err = None
+        for _ in range(3):
+            try:
+                self.real = _start_picamera(self.size)
+                if self.controls:
+                    self.real.set_controls(self.controls)
+                    time.sleep(1)
+                return
+            except Exception as e:
+                err = e
+                time.sleep(3)
+        raise RuntimeError(f"camera could not be reopened ({err})")
+
+
+_TIMEOUT = object()
+GRAB_TIMEOUT = 8          # s without a picture before the camera is restarted
+CAM_RESTARTS = 3          # failed restarts in a row before the scan stops
+
+
+class CameraStuck(Exception):
+    pass
+
+
+def _timed(fn, timeout, raise_on_timeout=False):
+    """Run fn in a helper thread; give up waiting after `timeout` s (the thread is
+    left behind: a stuck camera call can't be cancelled). Errors are re-raised."""
+    box = {}
+
+    def run():
+        try:
+            box["v"] = fn()
+        except BaseException as e:                 # noqa: BLE001
+            box["e"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        if raise_on_timeout:
+            raise CameraStuck()
+        return _TIMEOUT
+    if "e" in box:
+        raise box["e"]
+    return box.get("v")
+
+
 def start_camera(size):
+    return Camera(size)
+
+
+def _start_picamera(size):
     cam = open_camera()
     try:                                            # small extra stream for fast focusing
         cfg = cam.create_still_configuration(main={"size": size, "format": "RGB888"},
