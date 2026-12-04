@@ -86,9 +86,12 @@ function showUsb(u) {
                               : `${r.photos} photos, <span class="warn">still a folder</span>`;
         const dl = r.packed && !r.bad
           ? `<a class="dl" href="/api/usb/download?name=${encodeURIComponent(r.name)}" download>Download</a>` : '';
-        return `<div class="recent" title="${r.name}"><b>${title}</b><span>${when} · ${what}</span>${dl}</div>`;
+        const rd = !r.bad && r.photos
+          ? `<button class="dl rdbtn" data-n="${encodeURIComponent(r.name)}">Redo wells</button>` : '';
+        return `<div class="recent" title="${r.name}"><b>${title}</b><span>${when} · ${what}</span><div class="acts">${dl}${rd}</div></div>`;
       }).join('')
     : 'No scans yet.';
+  $('recent').querySelectorAll('.rdbtn').forEach(b => b.onclick = () => openRedo(decodeURIComponent(b.dataset.n)));
 }
 $('ejectBtn').onclick = async () => {
   $('usbBox').textContent = 'Finishing writing and ejecting…';
@@ -99,6 +102,7 @@ $('ejectBtn').onclick = async () => {
 // ---- the last scan stopped before the end: Resume / Start again / Delete
 let uf = null;
 function showUnfinished(u) {
+  paintRedo();
   uf = u && u.stick ? u.unfinished : null;
   $('unfinished').hidden = !uf;
   if (!uf) return;
@@ -125,6 +129,43 @@ async function ufAction(action) {
   if (action !== 'delete' && !d.error) poll();
   $('ufDelete').disabled = false;
 }
+// ---- image chosen wells of an earlier scan again (or ones it's missing)
+let rd = null, rdPick = new Set();
+async function openRedo(name) {
+  if (running) return;
+  const r = await fetch('/api/scaninfo?name=' + encodeURIComponent(name));
+  const d = await r.json();
+  if (!r.ok) { alert(d.error || 'Could not read that scan'); return; }
+  rd = d; rdPick = new Set();
+  showingResult = false; $('progressCard').hidden = true; $('formCard').hidden = false;
+  $('redoBox').hidden = false;
+  $('rdPlate').textContent = d.plate || d.name;
+  paintRedo();
+  $('redoBox').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+function paintRedo() {
+  if (!rd) return;
+  const has = new Set(rd.done);
+  $('rdGrid').innerHTML = ['FL', 'ML', 'BL', 'FR', 'MR', 'BR'].map(w =>
+    `<button class="${rdPick.has(w) ? 'on' : ''} ${has.has(w) ? 'has' : 'miss'}" data-w="${w}">
+       <b>${w}</b><small>${rdPick.has(w) ? (has.has(w) ? 'image again' : 'add') : (has.has(w) ? 'keep' : 'not in scan')}</small></button>`).join('');
+  $('rdGrid').querySelectorAll('button').forEach(b => b.onclick = () => {
+    const w = b.dataset.w; rdPick.has(w) ? rdPick.delete(w) : rdPick.add(w); paintRedo();
+  });
+  const n = rdPick.size;
+  $('rdGo').textContent = n ? `Image ${n} well${n > 1 ? 's' : ''}` : 'Pick wells';
+  $('rdGo').disabled = !n || running || !flatAt;
+  $('rdWhy').textContent = !flatAt ? 'Do the flat-field first (step 1).' : '';
+}
+$('rdCancel').onclick = () => { rd = null; $('redoBox').hidden = true; };
+$('rdGo').onclick = async () => {
+  if (!rd || !rdPick.size) return;
+  $('rdGo').disabled = true;
+  const d = await post('/api/redo', {name: rd.name, wells: [...rdPick]});
+  if (d.error) { $('rdWhy').textContent = d.error; $('rdGo').disabled = false; return; }
+  rd = null; $('redoBox').hidden = true; poll();
+};
+
 $('ufResume').onclick = () => ufAction('resume');
 $('ufRestart').onclick = () => ufAction('restart');
 $('ufDelete').onclick = () => ufAction('delete');

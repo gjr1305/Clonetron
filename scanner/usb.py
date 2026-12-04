@@ -158,7 +158,8 @@ def recent_scans(stick, n=10):
     if not os.path.isdir(root):
         return []
     out = []
-    for name in sorted((x for x in os.listdir(root) if not x.endswith(".part")), reverse=True):
+    for name in sorted((x for x in os.listdir(root)
+                        if not x.endswith(".part") and x != "calibration"), reverse=True):
         d = os.path.join(root, name)
         if name.endswith(".clonescan"):
             m = _manifest(d)

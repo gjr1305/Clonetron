@@ -554,7 +554,27 @@ class App:
                 argv += ["--wells", ",".join(wells)]
         scan_wells = []
         argvs = [argv]
-        if kind == "scan" and opts.get("from"):       # Resume / Start again a stopped scan
+        if kind == "scan" and opts.get("redo"):       # image chosen wells of an earlier scan again
+            if not self.flat_done_at:
+                self.busy.release()
+                return ("do the flat-field calibration first: it's needed after every restart "
+                        "(plate out, light pad on)")
+            st = self.scan_on_stick(opts.get("name", ""))
+            redo = [w for w in resume.WELL_ORDER if w in opts["redo"]]
+            if not st or not redo:
+                self.busy.release()
+                return "that scan isn't on the USB stick any more" if not st else "pick at least one well"
+            err, extra = self._scan_args({"wells": redo, "name": st["plate"]})
+            if err:
+                self.busy.release()
+                return err
+            args = resume.argv_for(st, extra[extra.index("--out") + 1], False, redo)
+            if "--map-each-well" not in args:
+                args.append("--map-each-well")
+            argvs = [argv + args]
+            title = "Redoing " + ", ".join(redo) + " of " + (resume.base_plate(st["plate"]) or "plate")
+            scan_wells = redo
+        elif kind == "scan" and opts.get("from"):     # Resume / Start again a stopped scan
             if not self.flat_done_at:
                 self.busy.release()
                 return ("do the flat-field calibration first: it's needed after every restart "
@@ -761,6 +781,17 @@ class App:
         self._uf_cache = (key, st)
         return st
 
+    def scan_on_stick(self, name):
+        """scan_state of a scan in the stick's Clonetron folder, by plain name."""
+        stick = usb.get(self.sim)
+        if (not stick or not name or os.path.basename(name) != name or name.startswith(".")
+                or name == "calibration"):
+            return None
+        path = os.path.join(stick["mount"], usb.SCAN_SUBFOLDER, name)
+        if not os.path.exists(path):
+            return None
+        return resume.scan_state(path)
+
     def unfinished_action(self, action, name):
         if action in ("resume", "restart"):
             return self.start_job("scan", {"from": name, "resume": action == "resume"})
@@ -949,6 +980,14 @@ def make_handler(app):
                 return self._file("scan.js")
             if path == "/api/usb":
                 return self._send(200, app.usb_state())
+            if path == "/api/scaninfo":
+                q = parse_qs(urlparse(self.path).query)
+                st = app.scan_on_stick(q.get("name", [""])[0])
+                if not st:
+                    return self._send(404, {"error": "that scan isn't on the USB stick"})
+                return self._send(200, {k: st[k] for k in ("name", "plate", "wells", "counts",
+                                                           "done", "photos_per_well")}
+                                  | {"plate": resume.base_plate(st["plate"])})
             if path == "/api/usb/download":
                 q = parse_qs(urlparse(self.path).query)
                 return self._download((q.get("name", [""])[0]))
@@ -1019,6 +1058,11 @@ def make_handler(app):
                 if b.get("name") in buttons.NAMES:
                     app.on_button(b["name"])
                 return self._send(200, app.state())
+            elif path == "/api/redo":
+                err = app.start_job("scan", {"redo": [str(w).upper() for w in b.get("wells", [])],
+                                             "name": str(b.get("name", ""))})
+                if not err:
+                    return self._send(200, app.job_state())
             elif path == "/api/unfinished":
                 err = app.unfinished_action(str(b.get("action", "")), str(b.get("name", "")))
                 if not err:

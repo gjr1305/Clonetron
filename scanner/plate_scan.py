@@ -55,6 +55,11 @@ stage is already moving to the next spot.
 - Re-shoots: no 10% cap; each searches wider (+-0.5 mm, further if needed) when
   focus isn't close by. Over 20% soft: the well's focus is measured again first.
 
+2026-12-04 (Redo wells):
+- --resume <scan> --redo BL,FR: image just those wells (again, or for the first
+  time); every other finished well is copied from <scan>. Saved as a new
+  '<plate>-redo' scan; the original is only read.
+
 2026-12-04 (Resume a stopped scan):
 - --resume <stopped scan>: wells that have all their photos are copied from the
   stopped scan; the rest (starting with the one that was cut off, from its start)
@@ -1600,20 +1605,22 @@ def focus_well(s, cam, w, home, guess, a, zmin, zmax, fcsv=None):
     return a0, bn, cn
 
 
-def saved_argv():
+def saved_argv(wells=None):
     """This run's settings, for Start again / Resume: no --resume, plain plate name."""
     out, skip = [], False
     for x in sys.argv[1:]:
         if skip:
             skip = False
             continue
-        if x == "--resume":
+        if x in ("--resume", "--redo"):
             skip = True
             continue
         out.append(x)
     if "--name" in out and out.index("--name") + 1 < len(out):
         i = out.index("--name") + 1
         out[i] = resume_mod.base_plate(out[i])
+    if wells and "--wells" in out and out.index("--wells") + 1 < len(out):
+        out[out.index("--wells") + 1] = ",".join(wells)   # every well the scan holds
     return out
 
 
@@ -1691,7 +1698,7 @@ def scan(a, wells, size, resume=None):
         if resume:                                 # carried over from the stopped scan's wells
             col_z.update({k: hz + v for k, v in resume.get("col_from_home", {}).items()})
             if col_z:
-                print("Focus heights from the finished wells: " + ", ".join(
+                print("Focus heights from the earlier scan: " + ", ".join(
                     f"{'left' if k == 'L' else 'right'} {v - hz:.2f} mm" for k, v in col_z.items()))
 
         calib = calibrate(s, cam, size) if a.calibrate else load_calib()
@@ -1710,7 +1717,7 @@ def scan(a, wells, size, resume=None):
                 "wells": all_wells, "radius_mm": a.radius, "rotate": a.rotate,
                 "size": list(size), "field_of_view_mm": [fx, fy],
                 "well_offsets_mm": WELL_OFFSETS, "photos_per_well": len(tiles),
-                "argv": saved_argv(),
+                "argv": saved_argv(all_wells),
                 "well_centres_machine_mm": {w: list(well_centre(w, home)) for w in all_wells}}
         if resume:
             info["resumed_from"] = os.path.basename(resume["path"])
@@ -2103,6 +2110,9 @@ def main():
     p.add_argument("--resume", metavar="SCAN", default=None,
                    help="continue a stopped scan (.clonescan or folder): its finished wells "
                         "are kept, the rest scanned; saved as a new <plate>-continued scan")
+    p.add_argument("--redo", metavar="WELLS", default=None,
+                   help="with --resume: image just these wells (e.g. BL,FR) and copy the "
+                        "other finished wells; saved as a new <plate>-redo scan")
     p.add_argument("--keep-folder", action="store_true",
                    help="leave the photos as a folder instead of packing them into one "
                         ".clonescan file")
@@ -2159,20 +2169,33 @@ def plan_resume(a, size):
     fx, fy = a.fov_x or fx, a.fov_y or fy
     n = len(tiles_for_well(fx * (1 - a.overlap), fy * (1 - a.overlap), a.radius))
     all_w = [w for w in st["wells"] if w in WELLS]
-    kept = [w for w in all_w if st["counts"].get(w, 0) == n]
-    todo = [w for w in all_w if w not in kept]
-    if not todo:                               # nothing left: take the last well again
-        todo = [all_w[-1]]
-        kept = all_w[:-1]
-    a.name = resume_mod.base_plate(st["plate"]) + resume_mod.CONTINUED
-    print(f"Resuming {st['name']}: keeping {', '.join(kept) or 'no wells'} "
-          f"({n} photos each), scanning {', '.join(todo)}", flush=True)
-    col = {}                                   # focus height per column from the kept wells
+    if a.redo:                                 # chosen wells only, the rest copied
+        redo = [w.strip().upper() for w in a.redo.split(",") if w.strip()]
+        bad = [w for w in redo if w not in WELLS]
+        if bad or not redo:
+            sys.exit(f"--redo: unknown well {bad[0] if bad else '(none given)'}")
+        kept = [w for w in all_w if w not in redo and st["counts"].get(w, 0) == n]
+        todo = [w for w in WELLS if w in redo]
+        all_w = [w for w in WELLS if w in kept or w in todo]
+        a.name = resume_mod.base_plate(st["plate"]) + resume_mod.REDO
+        dropped = [w for w in st["wells"] if w not in kept and w not in todo]
+        print(f"Redoing {', '.join(todo)} of {st['name']}; keeping {', '.join(kept) or 'no wells'}"
+              + (f"; leaving out unfinished {', '.join(dropped)}" if dropped else ""), flush=True)
+    else:
+        kept = [w for w in all_w if st["counts"].get(w, 0) == n]
+        todo = [w for w in all_w if w not in kept]
+        if not todo:                           # nothing left: take the last well again
+            todo = [all_w[-1]]
+            kept = all_w[:-1]
+        a.name = resume_mod.base_plate(st["plate"]) + resume_mod.CONTINUED
+        print(f"Resuming {st['name']}: keeping {', '.join(kept) or 'no wells'} "
+              f"({n} photos each), scanning {', '.join(todo)}", flush=True)
+    col = {}                                   # focus height per column from the old scan
     try:
         sc = clonescan.Scan(st["path"])
         for ln in sc.read_text("focus.csv").splitlines()[1:]:
             f = ln.split(",")
-            if len(f) > 4 and f[1] == "well-focus" and f[0] in kept and f[4]:
+            if len(f) > 4 and f[1] == "well-focus" and f[4]:
                 col.setdefault(f[0][1:], []).append(float(f[4]))
     except Exception:
         pass

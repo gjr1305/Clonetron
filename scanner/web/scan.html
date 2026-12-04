@@ -63,6 +63,16 @@
     <p class="help" id="ufHelp">Resume keeps the finished wells and carries on from the one that was cut off. Don't move the plate first.</p>
     <div class="why" id="ufWhy"></div>
   </div>
+  <div class="unfinished redo" id="redoBox" hidden>
+    <div class="dockhead"><h2>Redo wells</h2><span class="sub" id="rdPlate"></span></div>
+    <div class="rdgrid" id="rdGrid"></div>
+    <p class="help">Pick the wells to image. The other wells are copied from this scan, and the result is saved as a new "-redo" scan; this one isn't changed. Put the plate back the same way round.</p>
+    <div class="row">
+      <button class="primary" id="rdGo" disabled>Pick wells</button>
+      <button id="rdCancel">Cancel</button>
+    </div>
+    <div class="why" id="rdWhy"></div>
+  </div>
   <div class="dockhead"><h2>New scan</h2><span class="sub">Saved to the USB stick only</span></div>
   <div class="field">
     <label for="name">Plate name</label>

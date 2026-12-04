@@ -49,6 +49,7 @@ def fake_scan(argv):
     p.add_argument("--name", default="")
     p.add_argument("--wells", default="BL,BR,MR,ML,FL,FR")
     p.add_argument("--resume", default=None)
+    p.add_argument("--redo", default=None)
     a, _ = p.parse_known_args(argv)
     wells = a.wells.split(",")
     all_wells, kept, old = wells, [], None
@@ -56,10 +57,17 @@ def fake_scan(argv):
         old = resume.scan_state(a.resume)
         all_wells = old["wells"]
         n = old.get("photos_per_well")
-        kept = [w for w in all_wells if n and old["counts"].get(w, 0) == n]
-        wells = [w for w in all_wells if w not in kept] or [all_wells[-1]]
-        kept = [w for w in all_wells if w not in wells]
-        a.name = resume.base_plate(old["plate"]) + resume.CONTINUED
+        if a.redo:
+            redo = a.redo.split(",")
+            kept = [w for w in all_wells if w not in redo and n and old["counts"].get(w, 0) == n]
+            wells = [w for w in resume.WELL_ORDER if w in redo]
+            all_wells = [w for w in resume.WELL_ORDER if w in kept or w in wells]
+            a.name = resume.base_plate(old["plate"]) + resume.REDO
+        else:
+            kept = [w for w in all_wells if n and old["counts"].get(w, 0) == n]
+            wells = [w for w in all_wells if w not in kept] or [all_wells[-1]]
+            kept = [w for w in all_wells if w not in wells]
+            a.name = resume.base_plate(old["plate"]) + resume.CONTINUED
         print(f"Resuming {old['name']}: keeping {', '.join(kept) or 'no wells'}, "
               f"scanning {', '.join(wells)}", flush=True)
     saved = []
@@ -68,10 +76,12 @@ def fake_scan(argv):
         if skip:
             skip = False
             continue
-        if x == "--resume":
+        if x in ("--resume", "--redo"):
             skip = True
             continue
         saved.append(x)
+    if "--wells" in saved and saved.index("--wells") + 1 < len(saved):
+        saved[saved.index("--wells") + 1] = ",".join(all_wells)
     folder = os.path.join(a.out, time.strftime("%Y-%m-%d_%H%M%S") + ("_" + a.name if a.name else ""))
     os.makedirs(folder, exist_ok=True)
     print(f"SCAN_FOLDER: {folder}", flush=True)

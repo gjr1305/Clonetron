@@ -293,3 +293,15 @@ body.login .stage { background: radial-gradient(90% 80% at 30% 30%, #2a1f7a 0%, 
 .unfinished .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 6px; }
 .unfinished .row button { white-space: nowrap; padding-left: 6px; padding-right: 6px; }
 .unfinished .row button.primary { grid-column: 1 / -1; }
+
+/* redo chosen wells of an earlier scan */
+.recent .acts { display: flex; gap: 6px; }
+.recent button.dl { background: none; font-family: var(--ui); cursor: pointer; }
+.unfinished.redo { background: rgba(60,40,140,.35); border-color: rgba(142,107,255,.45); }
+.rdgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 4px 0 8px; }
+.rdgrid button { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 8px 2px;
+  border-radius: 10px; line-height: 1.1; }
+.rdgrid button small { font-size: 10.5px; color: var(--faint); }
+.rdgrid button.miss { border-style: dashed; }
+.rdgrid button.on { background: rgba(142,107,255,.55); border-color: #b9a4ff; }
+.rdgrid button.on small { color: #fff; }

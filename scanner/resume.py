@@ -17,6 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import clonescan  # noqa: E402
 
 CONTINUED = "-continued"
+REDO = "-redo"
+WELL_ORDER = ["BL", "BR", "MR", "ML", "FL", "FR"]
 
 
 def plate_of(name):
@@ -28,8 +30,12 @@ def plate_of(name):
 
 def base_plate(plate):
     """The plate name without the '-continued' a resume adds."""
-    while plate.endswith(CONTINUED):
-        plate = plate[:-len(CONTINUED)]
+    changed = True
+    while changed:
+        changed = False
+        for suf in (CONTINUED, REDO):
+            if plate.endswith(suf):
+                plate, changed = plate[:-len(suf)], True
     return plate
 
 
@@ -49,12 +55,14 @@ def scan_state(path):
     for r in rows:
         counts[r["well"]] = counts.get(r["well"], 0) + 1
     per = info.get("photos_per_well")
+    complete = bool(s.manifest.get("complete")) if s.zip is not None else False
+    started = [w for w in wells if counts.get(w)]
     if per:
         done = [w for w in wells if counts.get(w, 0) >= per]
+    elif complete:
+        done = started
     else:                     # older scans: a well is done if a later well was started
-        started = [w for w in wells if counts.get(w)]
         done = started[:-1]
-    complete = bool(s.manifest.get("complete")) if s.zip is not None else False
     name = os.path.basename(path.rstrip("/\\"))
     return {"path": path, "name": name, "plate": plate_of(name), "packed": s.zip is not None,
             "complete": complete, "wells": wells, "counts": counts, "photos_per_well": per,
@@ -86,9 +94,9 @@ def last_unfinished(root):
     return None
 
 
-def argv_for(st, out, resume):
-    """plate_scan.py arguments to run a stopped scan again (resume=False) or to
-    continue it (resume=True), saving to `out`."""
+def argv_for(st, out, resume, redo=None):
+    """plate_scan.py arguments to run a stopped scan again (resume=False), continue
+    it (resume=True), or image only the wells in `redo` again, saving to `out`."""
     old = list(st.get("argv") or [])
     if not old:                                            # scans made before argv was saved
         old = ["--wells", ",".join(st["wells"]), "--name", base_plate(st["plate"]),
@@ -98,7 +106,7 @@ def argv_for(st, out, resume):
         if skip:
             skip = False
             continue
-        if x in ("--out", "--resume"):
+        if x in ("--out", "--resume", "--redo"):
             skip = True
             continue
         clean.append(x)
@@ -107,8 +115,10 @@ def argv_for(st, out, resume):
         if i + 1 < len(clean):
             clean[i + 1] = base_plate(clean[i + 1])
     clean = ["--out", out] + clean
-    if resume:
+    if resume or redo:
         clean += ["--resume", st["path"]]
+    if redo:
+        clean += ["--redo", ",".join(redo)]
     return clean
 
 
