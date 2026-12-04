@@ -71,6 +71,7 @@ function showUsb(u) {
   } else if (u.unmounted && u.unmounted.length) {
     box.innerHTML = `<span class="why">${u.reason || 'A stick is plugged in but could not be opened. Unplug it and plug it back in.'}</span>`;
   } else box.innerHTML = '<span class="why">No USB stick. Plug one into the Pi.</span>';
+  showUnfinished(u);
   $('ejectBtn').hidden = !u.stick;
   $('simPlugBtn').hidden = !u.sim_ejected;
   $('recent').innerHTML = u.recent && u.recent.length
@@ -95,6 +96,39 @@ $('ejectBtn').onclick = async () => {
   if (d.error) alert(d.error); else $('usbBox').innerHTML = '<b>Safe to remove.</b>';
   usbInfo = d; $('ejectBtn').hidden = true; $('simPlugBtn').hidden = !d.sim_ejected; refreshForm();
 };
+// ---- the last scan stopped before the end: Resume / Start again / Delete
+let uf = null;
+function showUnfinished(u) {
+  uf = u && u.stick ? u.unfinished : null;
+  $('unfinished').hidden = !uf;
+  if (!uf) return;
+  const m = uf.name.replace(/\.clonescan$/, '').match(/^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)/);
+  const mon = m ? 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[+m[2] - 1] : '';
+  $('ufWhen').textContent = m ? `Started ${+m[3]} ${mon} ${m[4]}:${m[5]}` : '';
+  $('ufPlate').textContent = uf.plate || 'Unnamed plate';
+  const done = uf.done || [];
+  $('ufWells').textContent = (done.length ? `${done.join(', ')} done` : 'No well finished')
+    + (uf.cut ? ` · stopped in ${uf.cut}` : '') + ` · ${uf.photos} photos`;
+  $('ufResume').disabled = running || !flatAt || !done.length;
+  $('ufRestart').disabled = running || !flatAt;
+  $('ufWhy').textContent = !flatAt ? 'Do the flat-field first (step 1), then Resume or Start again.'
+    : !done.length ? 'No well finished, so Resume would be the same as Start again.' : '';
+}
+async function ufAction(action) {
+  if (!uf) return;
+  if (action === 'delete' && !confirm(`Delete the stopped scan "${uf.plate || uf.name}" from the USB stick? This can't be undone.`)) return;
+  if (action === 'restart' && !confirm(`Scan "${uf.plate}" again from the first well? The stopped scan stays on the stick until you delete it.`)) return;
+  ['ufResume', 'ufRestart', 'ufDelete'].forEach(id => $(id).disabled = true);
+  const d = await post('/api/unfinished', {action, name: uf.name});
+  if (d.error) { $('ufWhy').textContent = d.error; }
+  if (d.stick !== undefined) showUsb(d);
+  if (action !== 'delete' && !d.error) poll();
+  $('ufDelete').disabled = false;
+}
+$('ufResume').onclick = () => ufAction('resume');
+$('ufRestart').onclick = () => ufAction('restart');
+$('ufDelete').onclick = () => ufAction('delete');
+
 $('simPlugBtn').onclick = async () => { showUsb(await post('/api/usb/simplug')); refreshForm(); };
 
 // ---- step 1: flat-field after every restart

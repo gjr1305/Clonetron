@@ -52,6 +52,17 @@
 </aside>
 
 <aside class="dock right glass" id="formCard">
+  <div class="unfinished" id="unfinished" hidden>
+    <div class="dockhead"><h2>Last scan didn't finish</h2><span class="sub" id="ufWhen"></span></div>
+    <p class="help"><b id="ufPlate"></b><br><span id="ufWells"></span></p>
+    <div class="row">
+      <button class="primary" id="ufResume">Resume</button>
+      <button id="ufRestart">Start again</button>
+      <button id="ufDelete">Delete</button>
+    </div>
+    <p class="help" id="ufHelp">Resume keeps the finished wells and carries on from the one that was cut off. Don't move the plate first.</p>
+    <div class="why" id="ufWhy"></div>
+  </div>
   <div class="dockhead"><h2>New scan</h2><span class="sub">Saved to the USB stick only</span></div>
   <div class="field">
     <label for="name">Plate name</label>

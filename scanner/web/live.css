@@ -285,3 +285,11 @@ body.login .stage { background: radial-gradient(90% 80% at 30% 30%, #2a1f7a 0%, 
 .recent .dl { align-self: flex-start; margin-top: 4px; font-size: 12px; font-weight: 600; color: #cbbcff; text-decoration: none;
   border: 1px solid var(--edge); border-radius: 8px; padding: 6px 10px; }
 .recent .dl:hover { background: rgba(142,107,255,.15); color: #fff; }
+
+/* the last scan stopped before the end: Resume / Start again / Delete */
+.unfinished { margin: -2px 0 16px; padding: 12px 12px 10px; border-radius: 12px;
+  background: rgba(60,38,6,.45); border: 1px solid rgba(255,199,90,.35); }
+.unfinished .dockhead { margin-bottom: 6px; }
+.unfinished .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 6px; }
+.unfinished .row button { white-space: nowrap; padding-left: 6px; padding-right: 6px; }
+.unfinished .row button.primary { grid-column: 1 / -1; }

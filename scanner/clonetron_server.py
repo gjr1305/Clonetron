@@ -46,6 +46,7 @@ import hw      # noqa: E402
 import lcd     # noqa: E402
 import buttons # noqa: E402
 import usb     # noqa: E402
+import resume  # noqa: E402
 
 WEB = os.path.join(HERE, "web")
 AUTH_FILE = os.path.expanduser("~/.clonetron_auth.json")
@@ -553,7 +554,29 @@ class App:
                 argv += ["--wells", ",".join(wells)]
         scan_wells = []
         argvs = [argv]
-        if kind == "scan":
+        if kind == "scan" and opts.get("from"):       # Resume / Start again a stopped scan
+            if not self.flat_done_at:
+                self.busy.release()
+                return ("do the flat-field calibration first: it's needed after every restart "
+                        "(plate out, light pad on)")
+            st = self.unfinished(fresh=True)
+            if not st or st["name"] != opts["from"]:
+                self.busy.release()
+                return "that stopped scan isn't on the USB stick any more"
+            err, extra = self._scan_args({"wells": st["wells"], "name": st["plate"]})
+            if err:
+                self.busy.release()
+                return err
+            out = extra[extra.index("--out") + 1]
+            go_on = bool(opts.get("resume"))
+            args = resume.argv_for(st, out, go_on)
+            if "--map-each-well" not in args:
+                args.append("--map-each-well")
+            argvs = [argv + args]
+            plate = resume.base_plate(st["plate"]) or "plate"
+            title = ("Resuming " if go_on else "Scanning ") + plate
+            scan_wells = [w for w in st["wells"] if not (go_on and w in st["done"])]
+        elif kind == "scan":
             if not self.flat_done_at:
                 self.busy.release()
                 return ("do the flat-field calibration first: it's needed after every restart "
@@ -710,7 +733,50 @@ class App:
         stick = usb.get(self.sim, reasons)          # also opens a stick that wasn't opened
         return {"stick": stick, "unmounted": usb.unmounted(self.sim), "reason": reasons[0] if reasons else None,
                 "recent": usb.recent_scans(stick) if stick else [],
+                "unfinished": self.unfinished(stick),
                 "sim": self.sim, "sim_ejected": self.sim and not stick}
+
+    _uf_cache = (None, None)
+
+    def unfinished(self, stick=None, fresh=False):
+        """The newest scan on the stick if it stopped before the end (offered for
+        Resume / Start again / Delete). None while a scan is running."""
+        if self.job and self.job["status"] in ("running", "cancelling"):
+            return None
+        stick = stick or usb.get(self.sim)
+        if not stick:
+            return None
+        root = os.path.join(stick["mount"], usb.SCAN_SUBFOLDER)
+        try:
+            key = (root, tuple(sorted(os.listdir(root))), os.path.getmtime(root))
+        except OSError:
+            return None
+        if not fresh and self._uf_cache[0] == key:
+            return self._uf_cache[1]
+        st = resume.last_unfinished(root)
+        if st:
+            st = {k: st[k] for k in ("name", "plate", "path", "wells", "counts", "done", "cut",
+                                     "made", "photos", "photos_per_well", "packed")}
+            st["plate"] = resume.base_plate(st["plate"])
+        self._uf_cache = (key, st)
+        return st
+
+    def unfinished_action(self, action, name):
+        if action in ("resume", "restart"):
+            return self.start_job("scan", {"from": name, "resume": action == "resume"})
+        if action == "delete":
+            if self.job and self.job["status"] in ("running", "cancelling"):
+                return "a scan is running"
+            st = self.unfinished(fresh=True)
+            if not st or st["name"] != name:
+                return "that stopped scan isn't on the USB stick any more"
+            try:
+                resume.delete_scan(st["path"])
+            except OSError as e:
+                return f"couldn't delete it ({e})"
+            self._uf_cache = (None, None)
+            return None
+        return "unknown action"
 
     def _calibration_to_stick(self, log):
         """Keep a copy of the newest calibration on the stick (Clonetron/calibration/),
@@ -953,6 +1019,12 @@ def make_handler(app):
                 if b.get("name") in buttons.NAMES:
                     app.on_button(b["name"])
                 return self._send(200, app.state())
+            elif path == "/api/unfinished":
+                err = app.unfinished_action(str(b.get("action", "")), str(b.get("name", "")))
+                if not err:
+                    d = app.usb_state()
+                    d["job"] = app.job_state() if b.get("action") != "delete" else None
+                    return self._send(200, d)
             elif path == "/api/usb/simplug":
                 app.sim_plug()
                 return self._send(200, app.usb_state())

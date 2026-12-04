@@ -12,6 +12,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "analysis"))
 import clonescan  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import resume  # noqa: E402
 
 
 TW, TH = 410, 308                            # small fake photos
@@ -46,8 +48,30 @@ def fake_scan(argv):
     p.add_argument("--out", default="/tmp")
     p.add_argument("--name", default="")
     p.add_argument("--wells", default="BL,BR,MR,ML,FL,FR")
+    p.add_argument("--resume", default=None)
     a, _ = p.parse_known_args(argv)
     wells = a.wells.split(",")
+    all_wells, kept, old = wells, [], None
+    if a.resume:                              # same rules as plate_scan.py --resume
+        old = resume.scan_state(a.resume)
+        all_wells = old["wells"]
+        n = old.get("photos_per_well")
+        kept = [w for w in all_wells if n and old["counts"].get(w, 0) == n]
+        wells = [w for w in all_wells if w not in kept] or [all_wells[-1]]
+        kept = [w for w in all_wells if w not in wells]
+        a.name = resume.base_plate(old["plate"]) + resume.CONTINUED
+        print(f"Resuming {old['name']}: keeping {', '.join(kept) or 'no wells'}, "
+              f"scanning {', '.join(wells)}", flush=True)
+    saved = []
+    skip = False
+    for x in argv:
+        if skip:
+            skip = False
+            continue
+        if x == "--resume":
+            skip = True
+            continue
+        saved.append(x)
     folder = os.path.join(a.out, time.strftime("%Y-%m-%d_%H%M%S") + ("_" + a.name if a.name else ""))
     os.makedirs(folder, exist_ok=True)
     print(f"SCAN_FOLDER: {folder}", flush=True)
@@ -61,15 +85,38 @@ def fake_scan(argv):
     grid = [(dx, dy) for dy in np.arange(-R, R + 0.01, sy) for dx in np.arange(-R, R + 0.01, sx)
             if dx * dx + dy * dy <= (R + 1.6) ** 2]
     total = len(grid) * len(wells)
-    centres = {w: [100.0 - 40 * (i % 3), 50.0 + 40 * (i // 3)] for i, w in enumerate(wells)}
+    centres = {w: [100.0 - 40 * (i % 3), 50.0 + 40 * (i // 3)] for i, w in enumerate(all_wells)}
     with open(os.path.join(folder, "scan_info.json"), "w") as f:
         json.dump({"script": "sim_job.py", "made": time.strftime("%Y-%m-%d %H:%M:%S"),
-                   "wells": wells, "radius_mm": R, "rotate": 0, "size": [TW, TH],
-                   "field_of_view_mm": [3.22, 2.41], "well_centres_machine_mm": centres}, f)
+                   "wells": all_wells, "radius_mm": R, "rotate": 0, "size": [TW, TH],
+                   "field_of_view_mm": [3.22, 2.41], "well_centres_machine_mm": centres,
+                   "photos_per_well": len(grid), "argv": saved}, f)
     print(f"Field of view 3.22 x 2.41 mm, {len(grid)} photos per well, {total} in total.", flush=True)
-    taken, t0 = 0, time.time()
     csv = open(os.path.join(folder, "positions.csv"), "w")
     csv.write("file,well,machine_x_mm,machine_y_mm,machine_z_mm\n")
+    if kept:
+        rows, _ = resume.copy_wells(a.resume, folder, kept, log=lambda m: print(m, flush=True))
+        csv.write("".join(r + "\n" for r in rows))
+    stopped = False
+    try:
+        scan_wells(wells, argv, rng, grid, folder, csv, centres, vig, total)
+    except KeyboardInterrupt:
+        stopped = True
+        print("\nStopped. Halting the stage...", flush=True)
+    csv.close()
+    if not stopped:
+        print("\nScan done", flush=True)
+    print("PACKING", flush=True)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    out = clonescan.pack(folder, complete=not stopped, log=lambda m: print(m, flush=True))
+    print(f"SCAN_FILE: {out}", flush=True)
+    print(f"\nEverything is in {out}", flush=True)
+    if stopped:
+        sys.exit(1)
+
+
+def scan_wells(wells, argv, rng, grid, folder, csv, centres, vig, total):
+    taken, t0 = 0, time.time()
     for w in wells:
         print(f"\n{w}:", flush=True)
         if "--map-each-well" in argv:             # same lines as plate_scan.py
@@ -92,13 +139,6 @@ def fake_scan(argv):
                 print(f"  {taken}/{total}  {el / 60:4.1f} min, "
                       f"~{el / taken * (total - taken) / 60:.1f} min left", flush=True)
         print(f"  {w} done in 0.1 min", flush=True)
-    csv.close()
-    print(f"\nScan done: {taken} photos", flush=True)
-    print("PACKING", flush=True)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    out = clonescan.pack(folder, log=lambda m: print(m, flush=True))
-    print(f"SCAN_FILE: {out}", flush=True)
-    print(f"\nEverything is in {out}", flush=True)
 
 
 kind = sys.argv[1] if len(sys.argv) > 1 else "job"
